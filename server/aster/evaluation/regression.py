@@ -37,7 +37,7 @@ async def run_eval(conn, capability: str = "*") -> dict:
     # 评分工人按用例编号回传。名称可以相同，执行完成也可能没通过质量评审。
     from ..providers import router as provider
     grade_cap = registry.get_active(conn, "replay_grade")
-    if grade_cap and items and provider.available():
+    if grade_cap and items and not provider.codex_test() and provider.available():
         report = await asyncio.to_thread(runner.run_capability, grade_cap, None, None, {"items": items}, timeout_s=600)
         grades = {d["name"]: d for d in report.output.get("detail", [])} if report.ok else {}
         for item in items:

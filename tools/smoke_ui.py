@@ -1,6 +1,5 @@
 """构建后从空数据库验收浏览器。使用随机回环端口，默认只触发本机能力。"""
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -46,22 +45,54 @@ def check(page, url):
     assert not errors, errors
 
 
-def main():
+def check_switch(page, url):
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.set_default_timeout(12000)
+    for width in (1280, 390):
+        page.set_viewport_size({"width": width, "height": 800})
+        page.goto(url)
+        page.get_by_role("button", name="测试多步规划").click()
+        assert page.get_by_label("任务或消息").input_value().startswith("规划执行：")
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.get_by_role("button", name="设置", exact=True).click()
+        page.get_by_role("button", name="切换至离线").click()
+        page.get_by_role("button", name="启用 Codex 测试").wait_for()
+        assert not page.request.get(url + "/api/system/status").json()["provider_ready"]
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+        page.reload()
+        page.get_by_role("button", name="设置", exact=True).click()
+        page.get_by_role("button", name="启用 Codex 测试").click()
+        page.get_by_role("button", name="切换至离线").wait_for()
+        assert page.request.get(url + "/api/system/status").json()["provider_ready"]
+    assert not errors, errors
+
+
+def run(codex=False):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
     with tempfile.TemporaryDirectory(prefix="aster-ui-") as temp:
+        env = {"PATH": temp, "HOME": temp, "PYTHONUTF8": "1", "ASTER_PORT": str(port),
+               "ASTER_DATA_DIR": str(Path(temp) / "data"), "ASTER_WORKER_PYTHON": sys.executable}
+        if codex:
+            # 替身只提供登录探测。若界面自动发起推理，测试必须失败。
+            cli = Path(temp) / "codex"
+            cli.write_text('#!/bin/sh\nif [ "$*" = "login status" ]; then\n'
+                           '  echo "Logged in using ChatGPT"\n  exit 0\nfi\n'
+                           ': > "$HOME/inference"\nexit 1\n')
+            cli.chmod(0o700)
+        else:
+            env["ASTER_MODEL_DISABLED"] = "1"
         server = subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "aster.api.app:create_app", "--factory",
-             "--app-dir", "server", "--port", str(port), "--no-access-log"],
-            cwd=ROOT, env={**os.environ, "ASTER_DATA_DIR": temp, "ASTER_MODEL_DISABLED": "1",
-                           "ASTER_WORKER_PYTHON": sys.executable})
+            [sys.executable, "server/run.py", "--provider", "codex" if codex else "disabled"],
+            cwd=ROOT, env=env)
         try:
             for _ in range(100):
                 try:
                     with urlopen(f"{url}/api/system/status", timeout=1) as response:
-                        assert json.load(response)["provider_ready"] is False
+                        assert json.load(response)["provider_ready"] is codex
                     break
                 except OSError:
                     time.sleep(0.1)
@@ -69,13 +100,18 @@ def main():
                 raise RuntimeError("服务未就绪")
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
-                check(browser.new_page(), url)
+                (check_switch if codex else check)(browser.new_page(), url)
                 browser.close()
-            print("浏览器验收通过，已核对统计、下载、会话恢复、审批前取消、人工提案和窄屏布局。")
+            if codex:
+                assert not (Path(temp) / "inference").exists()
+                print("浏览器验收通过，已核对桌面和窄屏的测试示例、离线切换与恢复，未执行推理。")
+            else:
+                print("浏览器验收通过，已核对统计、下载、会话恢复、审批前取消、人工提案和窄屏布局。")
         finally:
             server.terminate()
             server.wait(timeout=10)
 
 
 if __name__ == "__main__":
-    main()
+    run()
+    run(codex=True)

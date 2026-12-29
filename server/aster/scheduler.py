@@ -15,6 +15,7 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from .db import connect, tx
+from .providers.codex_cli import CodexError
 
 _sched: BackgroundScheduler | None = None
 
@@ -233,15 +234,19 @@ def _fire(row_id: int) -> None:
             goal = execution_goal(row["goal"]) or row["goal"]
             intent = orchestrator.classify(goal, scheduled=True)
             task_id = orchestrator.create_task_with_intent(conn, goal, intent)
+        except CodexError as exc:
+            # 分类尚未建任务。明确通知并正常收尾，不能让一次性调度在重启时再次消耗额度。
+            _notify("task_done", f"定时任务未启动，{exc}")
         finally:
             conn.close()
-        asyncio.run(orchestrator.execute(task_id))  # 线程里新开事件循环（调度线程独立）
-        # L1 能力会停在审批口（awaiting_user）——如实通知"待批准"，不谎报完成
-        st, summary = _task_status(task_id)
-        if st == "awaiting_user":
-            _notify("task_done", f"定时任务等待你的批准：{row['goal'][:50]}（任务 #{task_id}）", task_id)
-        else:
-            _notify("task_done", f"定时任务执行完毕（#{task_id} {st}）：{row['goal'][:40]}\n{summary}", task_id)
+        if task_id is not None:
+            asyncio.run(orchestrator.execute(task_id))  # 线程里新开事件循环（调度线程独立）
+            # L1 能力会停在审批口（awaiting_user）——如实通知"待批准"，不谎报完成
+            st, summary = _task_status(task_id)
+            if st == "awaiting_user":
+                _notify("task_done", f"定时任务等待你的批准：{row['goal'][:50]}（任务 #{task_id}）", task_id)
+            else:
+                _notify("task_done", f"定时任务执行完毕（#{task_id} {st}）：{row['goal'][:40]}\n{summary}", task_id)
     else:
         _notify("alarm", f"⏰ {row['goal']}")
     # 周期任务已由调度器安排下一轮。重复注册会使触发时间漂移，还会复活执行中被停用的任务。

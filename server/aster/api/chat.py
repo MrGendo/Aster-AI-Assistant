@@ -73,7 +73,14 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         return {"type": "error", "error": "消息为空或过长"}
 
     # 任务型输入（链接/热点/统计/记忆/规划等）照旧走任务链
-    intent = orchestrator.classify(message)
+    # 明确要求对话时直接带入会话历史，避免把追问误判为新任务或重复请求模型。
+    if message.startswith(("对话：", "对话:")):
+        message = message[3:].strip()
+        if not message:
+            return {"type": "error", "error": "请在对话前缀后填写消息"}
+        intent = "chat"
+    else:
+        intent = orchestrator.classify(message)
     # 待办是轻量 DB 操作，不走任务机：直接执行并回执（不产生任务噪音）
     if intent == "todo_add":
         return {"type": "todo", "reply": _todo_add(message)}
@@ -110,8 +117,7 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         return {"type": "task", "id": task_id, "conversation_id": cid}
 
     if not provider.available():
-        return {"type": "error",
-                "error": "对话需要模型，当前未配置（任务型能力不受影响）"}
+        return {"type": "error", "error": "对话需要模型。" + provider.public_config()["reason"]}
 
     conn = connect()
     try:

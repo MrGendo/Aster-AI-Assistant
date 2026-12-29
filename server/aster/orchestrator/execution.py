@@ -162,6 +162,8 @@ async def run_plan(conn, task):
                 return core._fail(conn, tid, str(exc))
             steps = planner.validate_plan({"steps": plan}, conn)
         else:
+            if core.provider.codex_test() and not core.provider.available():
+                return core._fail(conn, tid, "无法生成计划。" + core.provider.public_config()["reason"])
             steps = await asyncio.to_thread(planner.make_plan, conn, goal, tid)
             if core._stop_requested(conn, tid):
                 return
@@ -209,6 +211,10 @@ async def run_plan(conn, task):
         if not ready:
             return core._fail(conn, tid, "剩余步骤的依赖无法满足")
         batch = ready[:PARALLEL_CAP]
+        if core.provider.codex_test():
+            # 模型通道串行。每次推理入账后再调度下一次，本地工具仍可并行。
+            models = [s for s in batch if s["capability"] in ("llm_task", "llm_verify")]
+            batch = [s for s in batch if s not in models[1:]]
         runs = await asyncio.gather(*(
             _run_step(conn, tid, rows[s["seq"]], s, outputs, goal, deadline) for s in batch))
         errors, waiting = [], []
@@ -230,7 +236,7 @@ async def run_plan(conn, task):
                 results[n] = result.output
                 key = step["output_key"]
                 outputs[n] = {key: result.output.get(key, result.output)}
-        if core._stop_requested(conn, tid):
+        if core._stop_requested(conn, tid, finishing=not (remaining or errors or waiting)):
             return
         if errors:
             step, result = errors[0]

@@ -5,7 +5,7 @@ import re
 
 import sqlite3
 from ..log import get_logger
-from ..providers import router as provider
+from ..providers import codex_cli, router as provider
 from ..runtime import registry
 
 log = get_logger("planner")
@@ -24,6 +24,8 @@ PLAN_PROMPT = """你是任务规划器。基于目标与可用能力清单，产
 规则：只使用清单内的能力；每步必须声明 output_key；input 引用格式为 $步骤序号.输出键，
 且输出键必须是被引用步声明的 output_key（引用整份输出就用那步的 output_key）；不超过 {n} 步；
 简单目标用单步；无法用清单能力完成的部分不要编造步骤。
+text_stats 的字符数输出键为 chars。llm_task 必须在 input.text 中传入素材，input.prompt 只写要求，输出键为 text。
+每步只填实际需要的字段，不要照抄示例中的备用能力、条件或占位符。
 on_fail 策略：核心产出步骤用 abort（失败终止）；富化/评分等辅助步骤用 skip（失败跳过不阻断）；
 网络类不稳定步骤可用 retry（失败重试一次）。
 run_if 用于"上游结果不同走不同分支"（如 $1.found == 否 则跳过深加工）；不需要条件就不填。
@@ -64,6 +66,8 @@ def _cap_lines(conn: sqlite3.Connection) -> str:
     enabled = settings.get("evo.cap_enabled")
     lines = []
     for r in rows:
+        if registry.unavailable_in_test(r["name"]):
+            continue
         if isinstance(enabled, list) and enabled and r["name"] not in enabled:
             continue
         d = json.loads(r["descriptor_json"])
@@ -144,6 +148,8 @@ def validate_plan(plan: dict, conn: sqlite3.Connection, known_keys: dict[int, se
                 or len(fallback) > 3 or not isinstance(cond, str)
                 or (cond and not RUN_IF_RE.fullmatch(cond.strip()))):
             return []
+        if registry.unavailable_in_test(name):
+            return []
         if name == "llm_verify":
             if (not isinstance(raw.get("verify"), str) or not raw["verify"].strip()
                     or not list(references(inputs)) or fallback):
@@ -151,7 +157,7 @@ def validate_plan(plan: dict, conn: sqlite3.Connection, known_keys: dict[int, se
         elif not registry.get_active(conn, name):
             return []
         if any(not isinstance(x, str) or x in (name, "llm_verify", "llm_task")
-               or not registry.get_active(conn, x) for x in fallback):
+               or registry.unavailable_in_test(x) or not registry.get_active(conn, x) for x in fallback):
             return []
         if any(k not in seen.get(n, ()) for n, k in references([inputs, cond])):
             return []
@@ -179,6 +185,8 @@ def make_plan(conn: sqlite3.Connection, goal: str,
             from .core import _add_usage
             _add_usage(conn, task_id, tokens=used)
         plan = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+    except codex_cli.CodexError:
+        raise
     except Exception as e:
         log.info("计划生成失败: %s", e)
         return None
@@ -214,6 +222,8 @@ def replan(conn: sqlite3.Connection, goal: str, done: list[dict],
         # 键名宽容：LLM 常把 steps 写成 plan（实测两次拒因之一）
         if isinstance(plan, dict) and not plan.get("steps") and isinstance(plan.get("plan"), list):
             plan = {"steps": plan["plan"]}
+    except codex_cli.CodexError:
+        raise
     except Exception as e:
         log.info("重规划失败: %s", e)
         return None
@@ -253,6 +263,8 @@ def review_plan(conn: sqlite3.Connection, task_id: int | None,
             _add_usage(conn, task_id, tokens=used)
         d = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
         issues = [i for i in (d.get("issues") or []) if isinstance(i, str) and i.strip()]
+    except codex_cli.CodexError:
+        raise
     except Exception as e:
         log.info("计划评审执行失败（用原计划）: %s", e)
         return steps
@@ -262,7 +274,7 @@ def review_plan(conn: sqlite3.Connection, task_id: int | None,
     if not issues:
         log.info("计划评审通过，无问题")
         return steps
-    log.info("计划评审发现 %d 个问题，重生成：%s", len(issues), "；".join(issues)[:200])
+    log.info("计划评审发现 %d 个问题，重新生成", len(issues))
     try:
         raw2, used2 = provider.chat_with_usage(
             [{"role": "user", "content": goal}],
@@ -277,6 +289,8 @@ def review_plan(conn: sqlite3.Connection, task_id: int | None,
             plan2 = {"steps": plan2["plan"]}
         steps2 = validate_plan(plan2, conn)
         return steps2 or steps
+    except codex_cli.CodexError:
+        raise
     except Exception as e:
         log.info("评审修补重生成失败（用原计划）: %s", e)
         return steps

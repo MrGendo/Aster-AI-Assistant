@@ -2,6 +2,7 @@
 import json
 import os
 import signal
+import sys
 import subprocess
 import tempfile
 import time
@@ -112,15 +113,19 @@ def run_capability(cap_row, task_id, step_id, payload: dict, timeout_s: int = 30
 
 def _run_with_conn(conn, cap_row, task_id, step_id, payload, timeout_s):
     from .environment import public_git_env, worker_env
+    from . import registry
+    from ..providers import router as provider
 
     name, risk, entry = cap_row["name"], cap_row["risk_level"], cap_row["entry"]
     if _cancelled(conn, task_id):
         return RunResult(False, -15, {}, "任务已取消", blocked=True)
+    trusted = cap_row["source"] == "builtin" and entry == f"{name}/run.py"
+    if provider.codex_test() and (not trusted or registry.unavailable_in_test(name)):
+        return RunResult(False, 4, {}, f"Codex 测试模式未开放 {name}，未启动扩展或外部模型", blocked=True)
     try:
         script = _entry(entry)
         version = gateway.digest(script.read_text(encoding="utf-8"))
         draft = entry.startswith("_drafts/")
-        trusted = cap_row["source"] == "builtin" and entry == f"{name}/run.py"
         if draft:
             expected = json.loads(cap_row["descriptor_json"]).get("script_digest")
             if expected and expected != version:
@@ -150,6 +155,8 @@ def _run_with_conn(conn, cap_row, task_id, step_id, payload, timeout_s):
         dedicated = CAPABILITIES_DIR.parent / ".venvs" / name / "bin/python"
         default = dedicated if trusted and dedicated.is_file() else WORKER_PYTHON
         py = os.environ.get(f"ASTER_WORKER_PYTHON_{name.upper()}", str(default)) if not draft else str(default)
+        if provider.codex_test():
+            py = sys.executable
         env = public_git_env(sandbox) if trusted and name == "repo_analysis" else worker_env(
             name, sandbox, draft=not trusted)
         result = _invoke(conn, task_id, [py, str(script)], env, payload, timeout_s)

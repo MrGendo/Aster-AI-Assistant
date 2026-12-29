@@ -5,6 +5,8 @@ from fastapi import APIRouter, HTTPException
 
 from ..db import connect
 from ..gateway import core as gateway
+from ..providers import codex_cli, router as provider
+from ..runtime import registry
 
 router = APIRouter(tags=["system"])
 
@@ -13,22 +15,30 @@ router = APIRouter(tags=["system"])
 def status() -> dict:
     conn = connect()
     try:
-        from ..providers import router as provider
-        # 启用数＝status='active' 的能力条数（enable/disable 端点即写 active/disabled）
-        enabled = conn.execute(
-            "SELECT COUNT(*) FROM capabilities WHERE status='active'"
-        ).fetchone()[0]
+        enabled = sum(not registry.unavailable_in_test(r["name"]) for r in conn.execute(
+            "SELECT name FROM capabilities WHERE status='active'"))
         model = provider.public_config()
         return {
             "paused": gateway.is_paused(conn),
-            "provider_ready": model["has_key"],
+            "provider_ready": model["ready"],
             "provider": model,
             "self_improve_enabled": False,
-            "auto_install_enabled": os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
+            "auto_install_enabled": not provider.codex_test() and os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
             "enabledCapabilities": enabled,
         }
     finally:
         conn.close()
+
+
+@router.post("/system/codex")
+def set_codex(body: dict) -> dict:
+    """只允许显式启动的测试实例切换，网页没有切换到付费 API 的入口。"""
+    if provider.configured_mode() != "codex":
+        raise HTTPException(403, "请用 --provider codex 启动独立测试实例")
+    if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+        raise HTTPException(422, "只接受布尔值 enabled")
+    codex_cli.set_enabled(body["enabled"])
+    return status()
 
 
 @router.post("/system/pause")

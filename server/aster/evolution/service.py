@@ -184,7 +184,7 @@ async def run_replay(conn: sqlite3.Connection, proposal_id: int | None) -> dict:
         gcap = registry.get_active(conn, "replay_grade")
     except Exception:
         pass
-    if gcap and results:
+    if gcap and results and not provider.codex_test():
         # results 以回放集名字为键——name 取键而非值字段（KeyError 教训）
         grade_items = [{"name": k, "output": v.get("summary_head", ""),
                         "criteria": "输出切题且包含具体事实或结果，不是拒绝、报错或空洞回复"}

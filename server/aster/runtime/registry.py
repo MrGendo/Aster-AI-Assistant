@@ -4,6 +4,7 @@ import sqlite3
 import time
 
 from ..db import tx
+from ..providers import router as provider
 
 # 内置能力描述同时用作规划器的输入契约
 BUILTIN = [
@@ -171,6 +172,15 @@ BUILTIN = [
         },
     },
 ]
+
+
+# 测试模式只开放已核查的内置工具。新适配器和自行连接模型的扩展不能继承本机登录。
+_CODEX_TOOLS = {"text_stats", "hot_news_digest", "repo_analysis", "repo_compare",
+                "repo_quality", "web_fetch", "news_fetch", "llm_task", "llm_verify"}
+
+
+def unavailable_in_test(name: str) -> bool:
+    return provider.codex_test() and name not in _CODEX_TOOLS
 
 
 def ensure_builtin(conn: sqlite3.Connection) -> None:

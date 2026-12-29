@@ -1,6 +1,6 @@
 # Aster · 本地多能力 Agent
 
-Aster 把自然语言请求转成可查看、可审批、可取消的任务。它可以在没有模型密钥的情况下统计文本、整理给定素材、设置提醒、登记人工提案、分析和比较 2 至 5 个公开 GitHub 仓库。配置 Anthropic 兼容模型后，可以对话、生成计划、加工结果和独立评审。
+Aster 把自然语言请求转成可查看、可审批、可取消的任务。它可以在没有模型密钥的情况下统计文本、整理给定素材、设置提醒、登记人工提案、分析和比较 2 至 5 个公开 GitHub 仓库。可通过 ChatGPT 登录的 Codex CLI 测试对话、规划、文本加工与独立评审。原有 Anthropic 兼容配置继续支持。
 
 适用于 macOS 或 Linux 上的单用户本地服务。FastAPI 只监听回环地址，SQLite 保存任务与检查点，Vue 提供对话、计划图、任务、审批、候选评估和回放界面。**请勿将端口暴露到公网或共享网络**。本地服务没有多用户身份认证，子进程与工作树也没有操作系统级隔离。
 
@@ -27,7 +27,39 @@ ASTER_MODEL_DISABLED=1 ASTER_DATA_DIR="$PWD/data/demo" .venv/bin/python server/r
 
 禁用模型不会禁用网络。仓库、网页、热点抓取及关注列表巡检仍会访问外部服务。想完全在本地体验，可选文本统计或给定素材去重。
 
-## 模型和可选能力
+## 用 Codex 额度测试 Agent
+
+确认本机 `codex login status` 显示使用 ChatGPT 登录。已有日常服务时，以下命令可以单独准备解释器和前端，保留原有的 `.venv` 和 `web/dist`。首次准备需要安装依赖，之后只需运行最后一行。
+
+```bash
+python3 -m venv .venvs/codex-test
+.venvs/codex-test/bin/python -m pip install -r server/requirements-dev.txt
+pnpm --dir web install --frozen-lockfile --ignore-scripts
+pnpm --dir web build --outDir codex-test/dist
+ASTER_PORT=8318 .venvs/codex-test/bin/python server/run.py --provider codex
+```
+
+前端代码更新后请重新运行上面的构建命令。测试实例优先读取 `web/codex-test/dist/`，缺少独立构建时使用 `web/dist/`。已按常规方式安装的用户也可直接用 `.venv/bin/python` 启动。
+
+1. 访问 [测试首页](http://127.0.0.1:8318)，确认页面显示“Codex 测试”。点击“测试多步规划”只会填入合成样例，发送后才开始执行。
+2. 在任务详情查看两个文本统计步骤、汇总、评审、用量与下载件。样例中“春风”和“山河入梦”各有 2 和 4 个字符，合计 6。可在同一会话发送“对话：刚才两段的字符数相差多少？”直接追问。
+3. 在“设置 → 模型测试”切换到离线，或再次启用 Codex。关闭时中断正在运行及排队的 CLI 请求，无法撤销服务端已处理的请求。刷新保留开关，重启按启动参数选择。离线只停用模型，公开仓库等网络工具仍可联网。
+
+`ASTER_MODEL_PROVIDER=codex` 和 `--provider codex` 等效。测试数据默认写入 `data/codex-test/`，显式设置的 `ASTER_DATA_DIR` 优先，请勿指向日常数据。用 `--provider disabled` 可启动纯离线模型实例。`ASTER_MODEL_DISABLED=1` 优先于所有模式，网页也无法解除。省略模式时沿用原有 Anthropic 兼容配置。
+
+- 仅 Codex 实例提供网页开关。每次推理前检查登录方式，拒绝 API Key 登录，不使用其他模型密钥。未登录、CLI 版本不支持、超时或额度不足会报告失败，不转到付费 API。登录探测结果最多缓存 15 秒，状态就绪不代表剩余额度充足。
+- 测试请求会把输入、相关会话和工具结果交给 Codex，消耗账户额度。只用可发送的测试材料。不会注入日常记忆或蒸馏结果。默认每次推理最多 120 秒，模型串行执行，本地工具仍可并行。任务记录的 token 不包含建任务前的意图分类和会话追问，不能据此推算剩余额度。
+- 测试模式提供 8 个已检查的内置能力，并支持独立评审。会自行调用模型的深度调研、浏览器、语义记忆和回放评分，以及外部适配器和自动安装均被阻止。平台改进只登记人工提案。
+
+### 复现真实测试
+
+安装开发依赖后，明确传入 `--live` 才能执行以下测试。脚本使用临时目录和合成输入，每轮最多发起 5 次 Codex 推理。若修订计划已占用第 5 次，脚本会说明跳过追问。常规测试和 CI 不运行这条命令。
+
+```bash
+.venvs/codex-test/bin/python tools/smoke_codex.py --live
+```
+
+## Anthropic 兼容模型和可选能力
 
 关闭演示服务后，在启动环境安全注入 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`，按供应商设置 `ASTER_MODEL` 和可选的 `ANTHROPIC_BASE_URL`，去掉 `ASTER_MODEL_DISABLED=1` 再启动。自定义端点和密钥应来自同一来源。模型调用可能发送任务内容、会话上下文和已启用的记忆，并产生费用。不要把凭证写进仓库。
 
@@ -82,6 +114,6 @@ bash -n tools/selfapply.sh
 
 测试需要先运行 `.venv/bin/python -m pip install -r server/requirements-dev.txt`。浏览器验收需要 Playwright 的 Chromium，构建后运行 `.venv/bin/python tools/smoke_ui.py`。
 
-测试使用临时数据库、本地工人和回环模型服务，无需个人凭证。GitHub Actions 另执行 Python 静态检查和锁文件构建。详见[主线验收矩阵](docs/agent-readiness.md)、[工程评估与验收边界](docs/engineering-review.md)、[需求文档](product_requirement.md)和[本次任务日志](docs/task-log/2026-12-29.md)。
+常规测试使用临时数据库、本地工人、CLI 替身和回环模型服务，无需个人凭证。GitHub Actions 另执行 Python 静态检查和锁文件构建。详见[主线验收矩阵](docs/agent-readiness.md)、[工程评估与验收边界](docs/engineering-review.md)、[需求文档](product_requirement.md)和[本次任务日志](docs/task-log/2026-12-29.md)。
 
 [MIT License](LICENSE)

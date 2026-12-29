@@ -13,7 +13,7 @@ from ..db import connect, tx
 from ..gateway import core as gateway
 from ..log import get_logger
 from ..memory import service as memory_svc
-from ..providers import router as provider
+from ..providers import codex_cli, router as provider
 from ..runtime import registry, runner
 
 log = get_logger("orchestrator")
@@ -142,7 +142,9 @@ def classify(goal: str, *, scheduled: bool = False) -> str:
                          "report", "deep_research", "mem0_add", "mem0_search",
                          "browser", "planned", "gap", "platform", "chat"):
                 return label
-        except Exception as e:  # 模型失败不阻塞：回落 chat
+        except codex_cli.CodexError:
+            raise
+        except Exception as e:  # 兼容旧模型的回退策略
             log.warning("意图分类模型调用失败，回落 chat: %s", e)
     return "chat"
 
@@ -199,11 +201,11 @@ def _cancel_requested(conn, task_id):
     return not row or bool(row[0])
 
 
-def _stop_requested(conn, task_id):
+def _stop_requested(conn, task_id, *, finishing=False):
     if _cancel_requested(conn, task_id):
         _fail(conn, task_id, "已取消")
         return True
-    reason = _budget_exceeded(conn, task_id)
+    reason = _budget_exceeded(conn, task_id, finishing=finishing)
     if reason:
         _fail(conn, task_id, reason)
         return True
@@ -244,15 +246,17 @@ async def execute(task_id: int) -> None:
         if task_id in _running_tasks:
             return
         _running_tasks.add(task_id)
+    token = codex_cli.task_context.set(task_id)
     try:
         await _execute_locked(task_id)
         with closing(connect()) as conn:
-            if gateway._get_setting(conn, "memory.distill", "0") == "1":
+            if not provider.codex_test() and gateway._get_setting(conn, "memory.distill", "0") == "1":
                 row = conn.execute("SELECT result_summary FROM tasks WHERE id=? AND status='completed' "
                                    "AND intent NOT IN ('self_improve','platform','chat')", (task_id,)).fetchone()
                 if row:
                     await asyncio.to_thread(_distill_memory, conn, task_id, row["result_summary"])
     finally:
+        codex_cli.task_context.reset(token)
         with _lock:
             _running_tasks.discard(task_id)
 
@@ -269,6 +273,8 @@ async def _execute_locked(task_id: int) -> None:
         task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         intent = task["intent"]
         if intent == "evolve":
+            if provider.codex_test():
+                return _fail(conn, task_id, "Codex 测试模式不接入外部适配器，未执行搜索或安装")
             from ..evolution import autoevolve
             autoevolve.ensure_steps(conn, task_id)
             await autoevolve.run(conn, task_id, task["goal"])
@@ -329,7 +335,7 @@ async def _execute_locked(task_id: int) -> None:
                 _fail(conn, task_id, "已取消")
                 return
             goal = task["goal"]
-            injection = memory_svc.context_injection(conn, goal)
+            injection = "" if provider.codex_test() else memory_svc.context_injection(conn, goal)
             try:
                 if provider.available():
                     answer, used = await asyncio.to_thread(provider.chat_with_usage,
@@ -362,7 +368,7 @@ async def _execute_locked(task_id: int) -> None:
             _fail(conn, task_id, f"能力 {cap_name} 不可用（不存在或未启用）")
             return
 
-        payload = await asyncio.to_thread(_build_payload, intent, task["goal"])
+        payload = await asyncio.to_thread(_build_payload, intent, task["goal"], conn, task_id)
         if _stop_requested(conn, task_id):
             return
         # 没有条目 → 尝试用 news_fetch 抓取（两能力串联的最小协作：抓原料→筛选排序）
@@ -378,7 +384,7 @@ async def _execute_locked(task_id: int) -> None:
             topic_cn = query or "科技热点"
             if query and provider.available():
                 try:
-                    q = (await asyncio.to_thread(provider.chat,
+                    q = (await asyncio.to_thread(_task_chat, conn, task_id,
                         [{"role": "user", "content": task["goal"]}],
                         system="提取用户想了解的主题的英文检索词（1-4个单词，只要主题本身，"
                                "不要任务动词如 digest/generator/news/summarize）。只输出检索词。",
@@ -386,8 +392,12 @@ async def _execute_locked(task_id: int) -> None:
                     )).strip().strip('"`\n')
                     if 2 < len(q) < 60:
                         query = q
+                except codex_cli.CodexError:
+                    raise
                 except Exception:
                     pass
+                if _stop_requested(conn, task_id):
+                    return
             fetch_res = await asyncio.to_thread(
                 runner.run_capability, fetch_cap, task_id, None,
                 {"query": query or None, "limit": 30}, timeout_s=60,
@@ -439,7 +449,9 @@ async def _execute_locked(task_id: int) -> None:
             result.output = await _prefetch_pages(conn, task_id, result.output)
             if _stop_requested(conn, task_id):
                 return
-            result.output = await asyncio.to_thread(_enrich_hot_news, result.output, result.output_path)
+            result.output = await asyncio.to_thread(_enrich_hot_news, conn, task_id, result.output, result.output_path)
+            if _stop_requested(conn, task_id):
+                return
         _set_status(conn, task_id, tsm.VERIFYING)
         summary = _deliver(intent, result.output)
         sources = result.output.get("sources") or []
@@ -458,6 +470,8 @@ async def _execute_locked(task_id: int) -> None:
                                        "evidence_sources": len(sources), "gate_reason": reason})
         _finish(conn, task_id, summary=summary, ref=ref, partial=reason)
     except Exception as exc:
+        if isinstance(exc, codex_cli.CodexError):
+            return _fail(conn, task_id, str(exc))
         log.error("任务 %s 执行异常（%s）", task_id, type(exc).__name__)
         _fail(conn, task_id, f"任务执行异常（{type(exc).__name__}），请检查输入、模型与能力配置")
     finally:
@@ -515,7 +529,14 @@ def _make_report(goal: str, materials: str) -> tuple[str, int]:
     return md.strip(), used
 
 
-def _enrich_hot_news(output: dict, output_path: str = "") -> dict:
+def _task_chat(conn, task_id, messages, **options):
+    """辅助调用也要在解析前记账，包括输出不符合约定的情况。"""
+    text, used = provider.chat_with_usage(messages, **options)
+    _add_usage(conn, task_id, tokens=used)
+    return text
+
+
+def _enrich_hot_news(conn, task_id, output: dict, output_path: str = "") -> dict:
     """热点榜单富化：逐条生成中文标题（翻译）+ 一句话摘要（≤60字）。
     成功后回写落盘文件——详情页/答案卡从文件加载，不回写则 UI 拿不到富化结果。
     失败静默降级回原始榜单——富化是增强不是前置条件。"""
@@ -523,7 +544,7 @@ def _enrich_hot_news(output: dict, output_path: str = "") -> dict:
     if not items or not provider.available():
         return output
     try:
-        raw = provider.chat(
+        raw = _task_chat(conn, task_id,
             [{"role": "user", "content": json.dumps(
                 [{"idx": i, "title": it.get("title", ""), "source": it.get("source", ""),
                   "page_text": it.get("page_text", "")}
@@ -555,6 +576,8 @@ def _enrich_hot_news(output: dict, output_path: str = "") -> dict:
             from pathlib import Path
             Path(output_path).write_text(
                 json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
+    except codex_cli.CodexError:
+        raise
     except Exception as e:
         log.info("热点富化失败，降级原榜单: %s", e)
     return output
@@ -608,16 +631,16 @@ def _add_usage(conn: sqlite3.Connection, task_id: int,
                      "WHERE id=?", (tokens, usd, task_id))
 
 
-def _budget_exceeded(conn: sqlite3.Connection, task_id: int) -> str | None:
-    """超预算返回可展示的熔断原因，未超返回 None"""
+def _budget_exceeded(conn: sqlite3.Connection, task_id: int, *, finishing=False) -> str | None:
+    """达到上限不能再发请求，但允许交付恰好用完预算的最后一步。"""
     row = conn.execute("SELECT tokens_used, cost_usd FROM tasks WHERE id=?",
                        (task_id,)).fetchone()
     if not row:
         return None
     max_tok, max_usd = _budgets(conn)
-    if row["tokens_used"] > max_tok:
+    if row["tokens_used"] > max_tok or (not finishing and row["tokens_used"] == max_tok):
         return f"预算熔断：本任务已用 {row['tokens_used']} tokens（上限 {max_tok}）"
-    if row["cost_usd"] > max_usd:
+    if row["cost_usd"] > max_usd or (not finishing and row["cost_usd"] == max_usd):
         return f"预算熔断：本任务已耗 ${row['cost_usd']:.2f}（上限 ${max_usd:.2f}）"
     return None
 
@@ -637,6 +660,8 @@ def _llm_task(conn: sqlite3.Connection, task_id: int, payload: dict) -> "runner.
         if not ans.strip():
             return RunResult(False, 2, {}, "模型没有返回文本")
         return RunResult(True, 0, {"text": ans.strip()})
+    except codex_cli.CodexError as exc:
+        return RunResult(False, 2, {}, str(exc), blocked=True)
     except Exception as e:
         return RunResult(False, 0, {}, f"文本加工失败：{e}")
 
@@ -662,7 +687,7 @@ def _llm_verify(conn: sqlite3.Connection, task_id: int, criteria: str,
         return RunResult(False, 0, {}, f"评审执行失败：{e}")
 
 
-def _build_payload(intent: str, goal: str) -> dict:
+def _build_payload(intent: str, goal: str, conn=None, task_id=None) -> dict:
     if intent == "repo_analysis":
         return {"repo_url": next(iter(repo_urls(goal)), "")}
     if intent == "hot_news":
@@ -674,7 +699,7 @@ def _build_payload(intent: str, goal: str) -> dict:
         body = re.sub(r"^.{0,40}?[:：]", "", goal, count=1).strip() or goal
         if provider.available():
             try:
-                raw = provider.chat(
+                raw = _task_chat(conn, task_id,
                     [{"role": "user", "content": body}],
                     system="从文本中提取新闻/热点条目，输出 JSON：{\"items\":[{\"title\":\"\",\"source\":\"\",\"category\":\"\",\"score\":热度数字0-100,\"age_hours\":发布距今小时数}]}。"
                            "score/age_hours 缺失时按内容合理估计。若文本中没有任何具体条目，输出 {\"items\":[]}。只输出 JSON。",
@@ -683,6 +708,8 @@ def _build_payload(intent: str, goal: str) -> dict:
                 items = json.loads(raw[raw.index("{"): raw.rindex("}") + 1]).get("items", [])
                 if items:
                     return {"topic": "行业热点", "top_n": 5, "items": items}
+            except codex_cli.CodexError:
+                raise
             except Exception as e:
                 log.warning("热点条目结构化失败: %s", e)
         return {"_empty": True}  # 标记无条目：由执行层给出诚实失败说明
@@ -793,7 +820,7 @@ def _finish(conn, task_id: int, summary: str, ref: str = "", partial: str = "") 
     """终态和结果必须原子可见，避免 SSE 收到完成后仍拿不到产物。"""
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
-        if _stop_requested(conn, task_id):
+        if _stop_requested(conn, task_id, finishing=True):
             return
         status = tsm.PARTIAL if partial else tsm.COMPLETED
         tsm.transition(conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()[0], status)

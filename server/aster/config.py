@@ -7,7 +7,11 @@ from pathlib import Path
 # 仓库根目录 = server/ 的上一级
 ROOT = Path(__file__).resolve().parent.parent.parent
 
-DATA_DIR = Path(os.environ.get("ASTER_DATA_DIR", ROOT / "data")).expanduser().resolve()
+# Codex 测试默认隔离会话、定时任务和记忆，不读取日常实例的数据。
+_default_dir = ROOT / "data"
+if os.getenv("ASTER_MODEL_PROVIDER") == "codex":
+    _default_dir /= "codex-test"
+DATA_DIR = Path(os.environ.get("ASTER_DATA_DIR", _default_dir)).expanduser().resolve()
 DB_PATH = DATA_DIR / "aster.db"
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 SANDBOX_DIR = DATA_DIR / "sandboxes"

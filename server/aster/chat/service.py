@@ -6,6 +6,7 @@ import time
 from ..db import tx
 from ..memory import service as memory_svc
 from ..providers import router as provider
+from ..runtime import registry
 
 HISTORY_WINDOW = 10  # 携带最近 10 条消息（≈5 轮），再早的靠记忆系统兜底
 
@@ -54,7 +55,11 @@ def _capability_manifest(conn: sqlite3.Connection) -> str:
     rows = conn.execute(
         "SELECT name, descriptor_json, status FROM capabilities WHERE status='active'").fetchall()
     lines = [f"- {r['name']}：{_json.loads(r['descriptor_json']).get('purpose', '')[:60]}"
-             for r in rows]
+             for r in rows if not registry.unavailable_in_test(r["name"])]
+    if provider.codex_test():
+        return ("当前为 Codex 测试模式。下面是 Aster 可调用的能力，回答中不要宣称已执行操作。\n"
+                + "\n".join(lines)
+                + "\n可建议用户发送“规划执行：任务内容”。不接入外部模型、第三方脚本和自动安装。")
     return (
         "你运行在 Aster 平台上，以下是平台【实际拥有】的能力，回答前先对照——"
         "用户想要的事若平台做得到，绝不允许说\"我无法/我没有这个功能\"，"
@@ -67,7 +72,7 @@ def _capability_manifest(conn: sqlite3.Connection) -> str:
 
 
 def converse(conn: sqlite3.Connection, conversation_id: int, message: str) -> str:
-    """一轮对话：存用户消息 → 组上下文（历史+记忆注入+能力清单）→ GLM 回复 → 存回复"""
+    """一轮对话：存用户消息 → 组上下文（历史+记忆注入+能力清单）→ 模型回复 → 存回复"""
     with tx(conn):
         conn.execute(
             "INSERT INTO messages(conversation_id, role, content, created_at) VALUES(?,?,?,?)",
@@ -76,7 +81,7 @@ def converse(conn: sqlite3.Connection, conversation_id: int, message: str) -> st
         conn.execute("UPDATE conversations SET title=? WHERE id=? AND title='对话'",
                      (message[:24], conversation_id))
     messages = history(conn, conversation_id)
-    injection = memory_svc.context_injection(conn, message)
+    injection = "" if provider.codex_test() else memory_svc.context_injection(conn, message)
     system = ("你是 Aster，务实、诚实的个人智能助手。用中文回答；无法确定的事直说，"
               "不编造。可以参考历史对话与已知用户背景。\n\n"
               + _capability_manifest(conn)

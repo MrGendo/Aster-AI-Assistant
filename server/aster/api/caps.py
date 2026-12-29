@@ -3,6 +3,7 @@ from fastapi import APIRouter, HTTPException
 
 from ..db import connect
 from ..evaluation import regression
+from ..runtime import registry
 
 router = APIRouter(tags=["capabilities"])
 
@@ -15,7 +16,7 @@ def list_caps() -> list[dict]:
             "SELECT id, name, kind, descriptor_json, status, source, version, risk_level, "
             "created_at, updated_at FROM capabilities ORDER BY status, name"
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r, test_blocked=registry.unavailable_in_test(r["name"])) for r in rows]
     finally:
         conn.close()
 

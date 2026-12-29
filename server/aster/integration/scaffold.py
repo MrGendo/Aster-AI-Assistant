@@ -34,6 +34,8 @@ worker 协议：从 stdin 读 JSON，向 stdout 打印结果 JSON（最后一行
 
 def generate(conn, candidate_id: int) -> dict:
     """生成适配草稿并落盘。返回 {ok, draft_path?, name?, error?}"""
+    if provider.codex_test():
+        return {"ok": False, "error": "Codex 测试模式不生成或执行适配器，不安装第三方依赖"}
     cand = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
     if not cand or cand["lifecycle"] not in ("compared", "pending_approval"):
         return {"ok": False, "error": "请先完成评估，已接入的候选不能覆盖原始草稿"}
@@ -99,6 +101,8 @@ def _draft(candidate_id):
 
 def run_isolated_test(conn, candidate_id: int, task_id=None) -> dict:
     """L2 批准仅覆盖一个草稿快照。独立目录和环境不提供网络或系统调用隔离。"""
+    if provider.codex_test():
+        return {"ok": False, "error": "Codex 测试模式不生成或执行适配器，不安装第三方依赖"}
     cand = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
     if not cand or cand["lifecycle"] not in ("compared", "isolated_test", "integration_eval", "pending_approval"):
         return {"ok": False, "error": "请先完成候选评估"}
@@ -151,6 +155,8 @@ def activate(conn, cid: int) -> dict:
     """候选、正式能力和版本记录必须同时生效，且绑定最后一次成功测试的快照。"""
     from ..evaluation import regression
 
+    if provider.codex_test():
+        raise ValueError("Codex 测试模式不接入外部适配器")
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         cand = conn.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()

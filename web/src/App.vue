@@ -89,6 +89,30 @@ async function api(path, opts) {
   return res.ok ? res.json() : { error: (await res.json().catch(() => ({}))).detail || "请求失败" };
 }
 
+const switchingModel = ref(false);
+const switchError = ref("");
+const modelStatus = computed(() => {
+  const model = sys.value?.provider;
+  if (model?.mode === "codex") return model.ready ? "Codex 测试" : "Codex 未就绪";
+  if (model?.mode === "disabled") return "模型已停用";
+  return model?.ready ? "模型已就绪" : "模型未配置";
+});
+async function toggleCodex() {
+  if (switchingModel.value) return;
+  const enabled = sys.value.provider.mode !== "codex";
+  switchingModel.value = true;
+  switchError.value = "";
+  try {
+    const result = await api("/system/codex", { method: "POST", body: JSON.stringify({ enabled }) });
+    if (result.error) switchError.value = result.error;
+    else sys.value = result;
+  } catch {
+    switchError.value = "切换未确认，请刷新后查看当前模式。";
+  } finally {
+    switchingModel.value = false;
+  }
+}
+
 async function refresh() {
   try {
     const query = searchQuery.value.trim();
@@ -125,9 +149,19 @@ async function runAnalyze() {
   proposals.value = await api("/proposals");
   analyzing.value = false;
 }
-async function runExperiment(id) { if (!confirm("确认执行真实回放？可能产生模型费用。")) return; await api(`/proposals/${id}/experiment`, { method: "POST" }); proposals.value = await api("/proposals"); }
+function confirmReplay(action) {
+  const hint = sys.value?.provider.can_toggle
+    ? (sys.value.provider_ready ? "可能联网并消耗 Codex 额度。" : "可能联网，模型当前不可用。")
+    : "可能联网或产生模型费用。";
+  return confirm(action + hint + "确认继续？");
+}
+async function runExperiment(id) {
+  if (!confirmReplay("将执行真实回放。")) return;
+  await api(`/proposals/${id}/experiment`, { method: "POST" });
+  proposals.value = await api("/proposals");
+}
 async function applyProposal(id) {
-  if (!confirm("确认应用这份参数提案并执行回归？回归可能产生模型费用。")) return;
+  if (!confirmReplay("将应用参数提案并执行回归。")) return;
   const r = await api('/proposals/' + id + '/apply', { method: "POST", body: JSON.stringify({ human: true }) });
   if (r.error) alert(r.error);
   await refresh();
@@ -340,7 +374,7 @@ async function rememberCase(task) {
   await loadEval();
 }
 async function runEval(name) {
-  if (!confirm("将执行这项能力及全局用例，可能联网或产生模型费用。确认继续？")) return;
+  if (!confirmReplay("将执行这项能力及全局用例。")) return;
   const r = await api("/eval/run", { method: "POST", body: JSON.stringify({ capability: name }) });
   alert(r.error ? `回归失败：${r.error}` : `回归完成：通过率 ${r.pass_rate}，质量 ${r.quality_pass_rate}`);
   loadEval();
@@ -469,7 +503,7 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
         </div>
       </div>
       <div v-if="sys" class="side-status" :class="{ warn: sys.paused }">
-        {{ sys.paused ? "已暂停" : sys.provider_ready ? "运行中" : "模型未配置" }}
+        {{ sys.paused ? "已暂停" : modelStatus }}
         <span v-if="pendingApprovals.length" class="badge">{{ pendingApprovals.length }} 待审批</span>
       </div>
     </nav>
@@ -479,8 +513,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
       <!-- 首页 = 纯对话（学 chatgpt-web/lobe-chat 三段式：消息流+底部输入+自动滚底） -->
       <section v-if="tab === 'home'" class="chat-home">
         <div class="chat-top">
-          <span class="chat-title">对话</span>
-          <span class="hint">{{ sys?.provider_ready ? "模型已就绪" : "本地工具可用" }} · 任务可在此跟踪和审批</span>
+          <span class="chat-title">{{ sys?.provider.can_toggle ? modelStatus : "对话" }}</span>
+          <span class="hint">{{ sys?.provider.mode === "codex" ? "使用 Codex 额度" : sys?.provider_ready ? "模型已就绪" : "本地工具可用" }} · 跟踪任务和审批</span>
           <button class="ghost" :disabled="sending" @click="convPanel = !convPanel; loadConvList()">历史会话</button>
           <button v-if="convId" :disabled="sending" class="ghost" @click="newConversation">新对话</button>
         </div>
@@ -499,7 +533,10 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
         <div class="chat-scroll" ref="chatScroll">
           <div v-if="!thread.length" class="chat-empty">
             <h1>想交给 Aster 什么任务？</h1>
-            <p>选择示例填入输入框，确认后发送。</p>
+            <p v-if="sys?.provider.mode === 'codex'">{{ sys.provider.reason || "发送任务会使用 Codex 额度，请只输入可用于测试的内容。" }}</p>
+            <p v-else>选择示例填入输入框，确认后发送。</p>
+            <button v-if="sys?.provider.mode === 'codex' && sys.provider_ready" class="primary"
+                    @click="goalText = '规划执行：分别调用两次文本统计工具，独立统计「春风」和「山河入梦」的字符数，不计引号。用文本加工步骤根据两次统计写一句中文，按顺序列出两项字符数和总和，使用阿拉伯数字。最后独立核对该结论和两个原始统计值。'">测试多步规划</button>
             <button @click="goalText = '统计字数：今天完成了两个任务。'">统计文本字数</button>
             <button @click="goalText = '日报：发布新版本；完成集成测试；发布新版本'">整理并去重日报</button>
             <button @click="goalText = '比较 https://github.com/pallets/flask 和 https://github.com/fastapi/fastapi'">对比两个公开仓库</button>
@@ -701,16 +738,17 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
           <div class="row spread">
             <b>{{ JSON.parse(c.descriptor_json).name }}</b>
             <div class="row">
-              <span class="st" :class="c.status === 'active' ? 'completed' : 'pending'">
+              <span v-if="c.test_blocked" class="hint">测试模式不可用</span>
+              <span v-else class="st" :class="c.status === 'active' ? 'completed' : 'pending'">
                 {{ { active: "正式可用", candidate: "候选（未开放）", disabled: "已停用", archived: "已归档" }[c.status] }}
               </span>
-              <button v-if="c.status === 'active'" @click="toggleCap(c.name, c.status)">停用</button>
-              <button v-else-if="c.status === 'disabled'" @click="toggleCap(c.name, c.status)">启用</button>
+              <button v-if="!c.test_blocked && c.status === 'active'" @click="toggleCap(c.name, c.status)">停用</button>
+              <button v-else-if="!c.test_blocked && c.status === 'disabled'" @click="toggleCap(c.name, c.status)">启用</button>
             </div>
           </div>
           <p>{{ JSON.parse(c.descriptor_json).purpose }}</p>
           <p class="meta">风险 {{ c.risk_level }} · 输入 {{ JSON.parse(c.descriptor_json).input }} · {{ JSON.parse(c.descriptor_json).cost }}</p>
-          <p v-if="evalBadge(c.name)" class="meta">
+          <p v-if="!c.test_blocked && evalBadge(c.name)" class="meta">
             回归 {{ evalBadge(c.name) }} · <button class="ghost tiny" @click.stop="runEval(c.name)">跑回归</button>
           </p>
         </div>
@@ -794,13 +832,29 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
             <b>系统</b>
             <button @click="togglePause">{{ sys?.paused ? "恢复运行" : "紧急停止" }}</button>
           </div>
-          <p v-if="sys" class="meta">
-            模型：{{ sys.provider.model }}（{{ sys.provider.base_url }}）· 密钥{{ sys.provider.has_key ? "已配置" : "未配置" }}
+          <p v-if="sys?.provider.mode === 'anthropic'" class="meta">
+            {{ sys.provider.model }}（{{ sys.provider.base_url }}）· {{ modelStatus }}
           </p>
+          <p v-else-if="sys && !sys.provider.can_toggle" class="meta">{{ sys.provider.reason }}</p>
           <!-- 启用能力数随 /system/status 一起返回，refresh() 时自动更新 -->
           <p v-if="sys" class="meta">启用能力：{{ sys.enabledCapabilities ?? 0 }} 个</p>
         </div>
 
+        <div v-if="sys?.provider.can_toggle" class="card">
+          <div class="row spread">
+            <b>模型测试</b>
+            <span class="st" :class="sys.provider_ready ? 'completed' : 'pending'" aria-live="polite">{{ modelStatus }}</span>
+          </div>
+          <p class="meta">Codex 会把输入和对话上下文发送给 ChatGPT，并消耗现有额度。此实例不调用付费模型 API。</p>
+          <p class="meta">切换至离线会停止当前模型调用，本地工具仍可使用。切换仅对本次启动有效。</p>
+          <p v-if="sys.provider.mode === 'codex' && sys.provider.reason" role="alert">{{ sys.provider.reason }}</p>
+          <p v-if="switchError" class="st failed" role="alert">{{ switchError }}</p>
+          <div class="row">
+            <button :disabled="switchingModel" @click="toggleCodex">
+              {{ switchingModel ? "正在切换…" : sys.provider.mode === "codex" ? "切换至离线" : "启用 Codex 测试" }}
+            </button>
+          </div>
+        </div>
         <div v-if="pendingApprovals.length" class="card">
           <b>等待审批</b>
           <div v-for="a in pendingApprovals" :key="a.id" class="approval-inline">

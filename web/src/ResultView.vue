@@ -76,6 +76,9 @@ const qj = computed(() => {
     <!-- 质量报告（QA）：验证链与证据的结构化呈现，未验证事项显式列出 -->
     <div v-if="qj && isTerminal(task.status)" class="quality-card">
       <div class="q-head">质量报告</div>
+      <div v-if="task.tokens_used > 0" class="q-row">
+        <span>任务记录用量</span><b>{{ task.tokens_used.toLocaleString() }} token</b>
+      </div>
       <div v-if="qj.结构校验 !== undefined" class="q-row">
         <span>结构校验</span><b>{{ qj.结构校验 ? '✓ 通过' : '✗ 未过' }}</b>
       </div>

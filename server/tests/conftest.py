@@ -7,7 +7,7 @@ import pytest
 
 _TMP = tempfile.TemporaryDirectory(prefix="aster-test-")
 os.environ.update(ASTER_DATA_DIR=_TMP.name, ASTER_WORKER_PYTHON=sys.executable,
-                  ASTER_MODEL_DISABLED="1", ASTER_ENABLE_SELF_IMPROVE="0",
+                  ASTER_MODEL_DISABLED="1", ASTER_MODEL_PROVIDER="anthropic", ASTER_ENABLE_SELF_IMPROVE="0",
                   ASTER_ENABLE_AUTO_INSTALL="0")
 for key in list(os.environ):
     if key.startswith(("ANTHROPIC_", "ASTER_WORKER_PYTHON_")):

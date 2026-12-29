@@ -11,6 +11,8 @@ from .. import scheduler
 from ..config import DATA_DIR
 from ..db import connect, migrate
 from ..gateway import core as gateway
+from ..providers import router as provider
+from ..providers.codex_cli import CodexError
 from ..runtime import registry
 from ..watch import loop as watch_loop
 from . import caps, chat, discovery, evals, evolution, memories, schedules, system, tasks, todos
@@ -48,6 +50,10 @@ async def _services():
 def create_app() -> FastAPI:
     app = FastAPI(title="Aster Platform", version="0.2.0", lifespan=lifespan)
 
+    @app.exception_handler(CodexError)
+    async def codex_unavailable(request: Request, exc: CodexError):
+        return JSONResponse({"type": "error", "error": str(exc), "detail": str(exc)}, status_code=503)
+
     @app.middleware("http")
     async def local_only(request: Request, call_next):
         # 仅同源浏览器和本地 CLI。CORS 单独使用不能阻止跨站写入。
@@ -78,6 +84,10 @@ def create_app() -> FastAPI:
     from starlette.staticfiles import StaticFiles
     from ..config import ROOT
     dist = ROOT / "web" / "dist"
+    # 独立构建供现有服务并行试用，日常实例始终使用原来的静态文件。
+    test_dist = ROOT / "web" / "codex-test" / "dist"
+    if provider.codex_test() and (test_dist / "index.html").is_file():
+        dist = test_dist
 
     # 缓存策略（vite 部署标准）：index.html 必须每次回源校验，否则浏览器会
     # 启发式缓存旧页面、引用已被新构建删除的旧哈希资源——DAG 箭头"改了却
