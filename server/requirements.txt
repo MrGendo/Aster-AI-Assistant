@@ -1,15 +1,12 @@
-# 主 venv 依赖（主板 + L0/L1 能力工人）
-# 注：gpt-researcher 阵营（deep_research）装在独立 venv .venvs/deep_research，
-# 与 browser-use 的 mcp 版本阵营互斥，见 README「快速开始」第 2 步
-fastapi
-uvicorn[standard]
-pydantic
-anthropic
-keyring
-httpx
-jieba
-pytest
-pytest-asyncio
+# 核心服务与无模型工具，扩展能力见 README
+fastapi==0.162.0
+uvicorn==0.54.0
+pydantic==2.13.5
+anthropic==1.17.0
+keyring==25.7.0
+httpx==0.28.1
+jieba==0.42.1
 apscheduler==3.11.3
-browser-use
-mem0ai
+PyYAML==6.0.3
+# Python 3.12 以上不再默认提供 jieba 使用的 pkg_resources
+setuptools<81

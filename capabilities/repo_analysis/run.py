@@ -26,7 +26,7 @@ def clone(url: str, sandbox: Path) -> tuple[bool, str]:
     dest = sandbox / "repo"
     try:
         proc = subprocess.run(
-            ["git", "clone", "--depth", "1", url, str(dest)],
+            ["git", "-c", "credential.helper=", "clone", "--depth", "1", "--", url, str(dest)],
             capture_output=True, text=True, timeout=300,
         )
     except subprocess.TimeoutExpired:
@@ -38,7 +38,7 @@ def clone(url: str, sandbox: Path) -> tuple[bool, str]:
 
 
 def analyze(dest: Path) -> dict:
-    files = [p for p in dest.rglob("*") if p.is_file() and ".git/" not in str(p)]
+    files = [p for p in dest.rglob("*") if not p.is_symlink() and p.is_file() and ".git" not in p.relative_to(dest).parts]
     total_mb = sum(f.stat().st_size for f in files) / 1048576
     if total_mb > MAX_REPO_MB:
         raise TooLarge(f"仓库工作区约 {total_mb:.0f}MB，超过 {MAX_REPO_MB}MB 上限")
@@ -52,15 +52,19 @@ def analyze(dest: Path) -> dict:
     lang_str = "、".join(f"{l}({c})" for l, c in langs.most_common(5)) or "未识别"
 
     # 测试证据：测试文件/目录的存在性（不等于测试质量——如实措辞）
-    test_files = [p for p in files if "test" in p.name.lower() or "tests" in str(p.parent).lower()]
+    test_files = [p for p in files if "test" in p.name.lower() or "tests" in p.relative_to(dest).parts]
     tests_desc = f"检出 {len(test_files)} 个测试相关文件" if test_files else "未检出测试文件（Phase 1 未验证测试可运行性）"
 
     # 许可证：仅识别常见文件与名称，不解读条款
     license_name = "未检出"
-    for p in files:
-        if p.name.upper().startswith("LICENSE") or p.name.upper() == "COPYING":
-            license_name = f"存在 {p.name}（条款需人工确认）"
-            break
+    root_files = {p.name for p in files if p.parent == dest}
+    licenses = sorted(n for n in root_files if n.upper().startswith(("LICENSE", "LICENCE", "COPYING")))
+    manifest_names = {"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml",
+                      "go.mod", "pom.xml", "Gemfile", "Dockerfile", "build.gradle"}
+    manifests = sorted(str(p.relative_to(dest)) for p in files
+                       if p.name in manifest_names and len(p.relative_to(dest).parts) <= 2)
+    if licenses:
+        license_name = f"存在 {licenses[0]}（条款需人工确认）"
 
     # 最近提交（浅克隆即最新一条）
     try:
@@ -72,8 +76,9 @@ def analyze(dest: Path) -> dict:
     readme = ""
     for name in ("README.md", "README_zh.md", "README_cn.md", "README"):
         p = dest / name
-        if p.exists():
-            readme = p.read_text(encoding="utf-8", errors="ignore")[:3000]
+        if p in files:
+            with p.open(encoding="utf-8", errors="ignore") as reader:
+                readme = reader.read(3000)
             break
 
     # 推测部分：来自 README 的项目自述，一律标注为未经证实的项目声明
@@ -106,6 +111,11 @@ def analyze(dest: Path) -> dict:
     return {
         "verified": {  # 以下均为从代码/克隆中直接观测到的事实
             "languages": lang_str,
+            "test_files": len(test_files),
+            "license_files": licenses,
+            "manifests": manifests,
+            "commit": subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, timeout=10).stdout.strip(),
             "total_files": len(files),
             "workspace_mb": round(total_mb, 1),
             "tests": tests_desc,
@@ -148,6 +158,7 @@ def main() -> int:
         print(json.dumps({"error": str(e)}, ensure_ascii=False))
         return 3
 
+    report["repo_url"] = url
     print(json.dumps(report, ensure_ascii=False))
     return 0
 

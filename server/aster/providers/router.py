@@ -5,42 +5,37 @@ import os
 from pathlib import Path
 
 from ..db import connect
-from ..gateway.core import _get_setting, set_setting
-from ..security.keyring_store import get_secret, set_secret
+from ..gateway.core import _get_setting
+from ..security.keyring_store import get_secret
 
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 
 
-def bootstrap_from_claude_cli(conn) -> None:
-    """首次启动时复用 claude CLI 的 GLM 配置（用户已批准复用现有 Key，见 spec Q3）。
-    只在 keychain 尚无密钥时执行一次，且绝不打印密钥内容。"""
-    if get_secret("provider.api_key"):
-        return
-    if not CLAUDE_SETTINGS.exists():
-        return
-    try:
-        env = json.loads(CLAUDE_SETTINGS.read_text()).get("env", {})
-        base_url = env.get("ANTHROPIC_BASE_URL", "")
-        token = env.get("ANTHROPIC_AUTH_TOKEN", "")
-        if base_url and token:
-            set_secret("provider.api_key", token)
-            set_setting(conn, "provider.base_url", base_url)
-            set_setting(conn, "provider.default", "glm")
-            set_setting(conn, "provider.model", os.environ.get("ASTER_MODEL", "glm-4.7"))
-    except (json.JSONDecodeError, OSError):
-        pass  # 配置不可读就静默跳过，走设置页手工配置
-
-
 def provider_config() -> dict:
-    """汇总 provider 运行配置：keychain 密钥 + settings 非敏感项 + 环境变量兜底"""
+    """显式环境变量优先，兼容旧安装的密钥链和选用的 Claude 配置"""
+    config = {"api_key": "", "base_url": "", "model": os.getenv("ASTER_MODEL") or "glm-4.7"}
+    if os.getenv("ASTER_MODEL_DISABLED") == "1":
+        return config
+    # 端点和密钥必须来自同一份配置，避免把已保存的凭证发送给其他服务。
+    key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
+    if key:
+        return dict(config, api_key=key, base_url=os.getenv("ANTHROPIC_BASE_URL", ""))
+    if os.getenv("ASTER_USE_CLAUDE_SETTINGS") == "1":
+        try:
+            env = json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8")).get("env", {})
+            if env.get("ANTHROPIC_BASE_URL") and env.get("ANTHROPIC_AUTH_TOKEN"):
+                return dict(config, api_key=env["ANTHROPIC_AUTH_TOKEN"], base_url=env["ANTHROPIC_BASE_URL"])
+        except (AttributeError, OSError, ValueError):
+            pass
+        return config
+    key = get_secret("provider.api_key")
+    if not key:
+        return config
     conn = connect()
     try:
-        return {
-            "api_key": get_secret("provider.api_key") or os.environ.get("ANTHROPIC_AUTH_TOKEN", ""),
-            "base_url": _get_setting(conn, "provider.base_url")
-            or os.environ.get("ANTHROPIC_BASE_URL", ""),
-            "model": _get_setting(conn, "provider.model", "glm-4.7"),
-        }
+        return {"api_key": key,
+                "base_url": _get_setting(conn, "provider.base_url", ""),
+                "model": os.getenv("ASTER_MODEL") or _get_setting(conn, "provider.model", "glm-4.7")}
     finally:
         conn.close()
 
@@ -61,12 +56,14 @@ def chat_with_usage(messages: list[dict], system: str | None = None,
     import anthropic
 
     cfg = provider_config()
-    client = anthropic.Anthropic(api_key=cfg["api_key"], base_url=cfg["base_url"] or None)
-    resp = client.messages.create(
-        model=cfg["model"],
-        max_tokens=max_tokens,
-        system=system or "",
-        messages=messages,
-    )
+    if not cfg["api_key"]:
+        raise RuntimeError("尚未配置模型，请设置模型环境变量后重启")
+    try:
+        with anthropic.Anthropic(api_key=cfg["api_key"], base_url=cfg["base_url"] or None,
+                                 timeout=90, max_retries=1) as client:
+            resp = client.messages.create(model=cfg["model"], max_tokens=max_tokens,
+                                          system=system or "", messages=messages)
+    except anthropic.APIError as exc:
+        raise RuntimeError(f"模型请求失败（{type(exc).__name__}），请检查网络、端点和凭证") from None
     used = (resp.usage.input_tokens + resp.usage.output_tokens) if resp.usage else 0
     return "".join(b.text for b in resp.content if b.type == "text"), used

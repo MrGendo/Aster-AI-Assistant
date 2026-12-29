@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 
-from ..db import connect, tx
+from ..db import tx
 from ..log import get_logger
 
 log = get_logger("regression")
@@ -19,48 +19,42 @@ async def run_eval(conn, capability: str = "*") -> dict:
     from ..runtime import registry, runner
 
     rows = conn.execute(
-        "SELECT * FROM eval_cases WHERE enabled=1 AND capability=?",
+        "SELECT * FROM eval_cases WHERE enabled=1 AND capability IN (?,'*') ORDER BY id",
         (capability,)).fetchall()
     if not rows:
         return {"ok": False, "error": "没有启用的用例", "capability": capability}
-    results, ok_n = {}, 0
-    now = int(time.time())
-    for r in rows:
-        task_id = orch.create_task(conn, r["goal"])
-        await orch.execute(task_id)
-        t = conn.execute("SELECT status, result_summary, error FROM tasks WHERE id=?",
-                         (task_id,)).fetchone()
-        passed = t["status"] == "completed"
-        ok_n += passed
-        results[r["name"]] = {"task_id": task_id, "status": t["status"], "passed": passed,
-                              "summary": (t["result_summary"] or t["error"] or "")[:120]}
-    # 质量维度（llm-rubric）：完成≠合格，输出还要切题有料
-    quality = {}
-    gcap = registry.get_active(conn, "replay_grade")
-    if gcap and results:
-        items = [{"name": k, "output": v["summary"],
-                  "criteria": next((x["expect"] for x in rows if x["name"] == k), DEFAULT_EXPECT)}
-                 for k, v in results.items()]
-        gres = await asyncio.to_thread(
-            runner.run_capability, gcap, None, None, {"items": items}, timeout_s=600)
-        if gres.ok:
-            quality = gres.output
-    q_pass = quality.get("quality_pass_rate") if quality else None
+    results, items = {}, []
+    for row in rows:
+        key = str(row["id"])
+        tid = await asyncio.to_thread(orch.create_task, conn, row["goal"])
+        await orch.execute(tid)
+        task = conn.execute("SELECT status,result_summary,error FROM tasks WHERE id=?", (tid,)).fetchone()
+        summary = task["result_summary"] or task["error"] or ""
+        results[key] = {"name": row["name"], "task_id": tid, "status": task["status"],
+                        "passed": task["status"] == "completed", "summary": summary[:120], "graded": None}
+        if results[key]["passed"]:
+            items.append({"name": key, "output": summary[:800], "criteria": row["expect"] or DEFAULT_EXPECT})
+    # 评分工人按用例编号回传。名称可以相同，执行完成也可能没通过质量评审。
+    from ..providers import router as provider
+    grade_cap = registry.get_active(conn, "replay_grade")
+    if grade_cap and items and provider.available():
+        report = await asyncio.to_thread(runner.run_capability, grade_cap, None, None, {"items": items}, timeout_s=600)
+        grades = {d["name"]: d for d in report.output.get("detail", [])} if report.ok else {}
+        for item in items:
+            result = results[item["name"]]
+            grade = grades.get(item["name"], {})
+            result["graded"] = grade.get("pass") is True
+            result["passed"] = result["graded"]
+            result["reason"] = grade.get("reason") or report.error or "缺少有效评分"
     with tx(conn):
-        for r in rows:
-            conn.execute("UPDATE eval_cases SET last_result_json=?, finished_at=? WHERE id=?",
-                         (json.dumps({**results[r["name"]],
-                                      "graded": (quality.get("results") or [{}])[0].get("pass")
-                                      if not quality else None}, ensure_ascii=False),
-                          now, r["id"]))
+        for key, result in results.items():
+            conn.execute("UPDATE eval_cases SET last_result_json=?,finished_at=? WHERE id=?",
+                         (json.dumps(result, ensure_ascii=False), int(time.time()), int(key)))
+    passed = sum(v["passed"] for v in results.values())
+    graded = [v["graded"] for v in results.values() if v["graded"] is not None]
     return {"ok": True, "capability": capability, "ran": len(results),
-            "pass_rate": f"{ok_n}/{len(results)}",
-            "quality_pass_rate": q_pass or "未运行", "detail": results}
-
-
-def _cap_updated_at(conn, capability: str) -> int:
-    row = conn.execute("SELECT updated_at FROM capabilities WHERE name=?", (capability,)).fetchone()
-    return row["updated_at"] if row else 0
+            "pass_rate": f"{passed}/{len(results)}",
+            "quality_pass_rate": f"{sum(graded)}/{len(graded)}" if graded else "未运行", "detail": results}
 
 
 def regression_ok(conn, capability: str) -> tuple[bool, str]:

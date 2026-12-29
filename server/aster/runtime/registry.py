@@ -5,8 +5,22 @@ import time
 
 from ..db import tx
 
-# 注册表内置的两个能力（Phase 1）；descriptor 字段即 PRD 6.4 的 Phase 1 子集
+# 内置能力描述同时用作规划器的输入契约
 BUILTIN = [
+    {
+        "name": "repo_compare", "kind": "tool", "risk_level": "L0", "entry": "repo_compare/run.py",
+        "descriptor": {"name": "多仓证据对比", "purpose": "比较 2 至 5 个公开仓库的静态证据",
+                       "input": "repositories 数组，元素含 url 和 report（完整 repo_analysis 结果）",
+                       "output": "Markdown summary、repositories、missing 与 sources",
+                       "cost": "纯本地", "limits": "不运行候选代码，不判断许可适用性"},
+    },
+    {
+        "name": "hot_news_digest", "kind": "tool", "risk_level": "L0", "entry": "hot_news_digest/run.py",
+        "descriptor": {"name": "热点日报", "purpose": "按规范化标题或相同链接去重，热度按时间衰减",
+                       "input": "items（含 title 的对象数组），可选 topic、top_n",
+                       "output": "digest_markdown、top_items", "cost": "纯本地",
+                       "limits": "最多 200 条，不合并仅语义相似的标题"},
+    },
     {
         "name": "repo_analysis",
         "kind": "task",
@@ -163,9 +177,11 @@ def ensure_builtin(conn: sqlite3.Connection) -> None:
     """启动时登记/刷新内置能力；内置能力默认 active（自研、白名单内、已随代码评审）"""
     now = int(time.time())
     for cap in BUILTIN:
-        row = conn.execute("SELECT id FROM capabilities WHERE name=?", (cap["name"],)).fetchone()
+        row = conn.execute("SELECT id,source FROM capabilities WHERE name=?", (cap["name"],)).fetchone()
         with tx(conn):
             if row:
+                if row["source"] != "builtin":
+                    continue
                 conn.execute(
                     "UPDATE capabilities SET descriptor_json=?, entry=?, updated_at=? WHERE id=?",
                     (json.dumps(cap["descriptor"], ensure_ascii=False), cap["entry"], now, row["id"]),

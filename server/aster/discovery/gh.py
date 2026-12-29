@@ -17,7 +17,7 @@ def search_repos(query: str, limit: int = 5) -> list[dict]:
             capture_output=True, text=True, timeout=30,
         )
         if out.returncode != 0:
-            log.warning("gh 搜索失败: %s", out.stderr.strip()[:200])
+            log.warning("gh 搜索失败，退出码 %s", out.returncode)
             return []
         items = json.loads(out.stdout).get("items", [])
         return [
@@ -33,7 +33,7 @@ def search_repos(query: str, limit: int = 5) -> list[dict]:
             }
             for it in items
         ]
-    except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
         log.warning("gh 搜索异常: %s", e)
         return []
 

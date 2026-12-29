@@ -1,46 +1,108 @@
-# 能力运行时：worker 子进程隔离执行
-# 协议：JSON 进 stdin → JSON 出 stdout，退出码表达结果类别；进程组终止防孤儿（Phase 0 PoC-2 治理模式）
+"""能力执行器。每次调用独占数据库连接、工作目录、进程组与审计记录。"""
 import json
 import os
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
+from uuid import uuid4
 
-from ..config import CAPABILITIES_DIR, DATA_DIR, RUNS_DIR, SANDBOX_DIR, WORKER_PYTHON
+from ..config import CAPABILITIES_DIR, DATA_DIR, SANDBOX_DIR, WORKER_PYTHON
 from ..db import connect, tx
 from ..gateway import core as gateway
 from ..log import get_logger
+from .artifacts import write_result
 
 log = get_logger("runner")
-
-# worker 退出码约定（与 capabilities/*/run.py 保持一致）
-EXIT_OK = 0
-EXIT_INVALID_INPUT = 4
-EXIT_TOO_LARGE = 3
-EXIT_FAILED = 2
+MAX_OUTPUT = 4 * 1024 * 1024
 
 
 class RunResult:
     def __init__(self, ok: bool, exit_code: int, output: dict, error: str = "", duration_ms: int = 0,
-                 pending_approval: bool = False, output_path: str = ""):
+                 pending_approval: bool = False, output_path: str = "", blocked: bool = False):
         self.ok, self.exit_code, self.output, self.error = ok, exit_code, output, error
         self.duration_ms = duration_ms
-        self.pending_approval = pending_approval  # 网关挂起：任务应转等待用户而非失败
-        self.output_path = output_path  # 结果落盘路径：任务 result_ref 用（详情页可展开）
+        self.pending_approval = pending_approval
+        self.output_path = output_path
+        self.blocked = blocked  # 审批、暂停和取消不得进入自动重试或重规划
 
 
-def run_capability(
-    cap_row,
-    task_id: int | None,
-    step_id: int | None,
-    payload: dict,
-    timeout_s: int = 300,
-) -> RunResult:
-    """执行一个能力。**内部自开/自关 sqlite 连接**（并行安全的前提：跨线程共享
-    一条连接会在并发写下互相踩），执行前过网关，结果与审计落库。
-    返回 RunResult；被网关拦下时 ok=False 且 error 给出可直接展示给用户的原因。
-    """
+def _entry(entry: str) -> Path:
+    root = CAPABILITIES_DIR
+    if entry.startswith("_drafts/"):
+        root = DATA_DIR / "drafts"
+        entry = entry.removeprefix("_drafts/")
+    path = (root / entry).resolve()
+    if not path.is_relative_to(root.resolve()) or path.suffix != ".py" or not path.is_file():
+        raise ValueError("能力入口无效或缺失，请检查安装")
+    return path
+
+
+def _stop_group(proc):
+    # 即使组长先退出，也要终止同组内仍持有资源的后代。
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    proc.wait()
+
+
+def _cancelled(conn, task_id):
+    if task_id is None:
+        return False
+    row = conn.execute("SELECT cancel_requested, status FROM tasks WHERE id=?", (task_id,)).fetchone()
+    return not row or row["cancel_requested"] or row["status"] == "cancelled"
+
+
+def _invoke(conn, task_id, cmd, env, payload, timeout_s):
+    # 文件承接输出，避免日志填满管道阻塞取消。只接受最后一个非空行上的 JSON 对象。
+    with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout:
+        stdin.write(json.dumps(payload, ensure_ascii=False).encode())
+        stdin.seek(0)
+        deadline = time.monotonic() + timeout_s
+        proc = subprocess.Popen(cmd, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
+                                cwd=env["ASTER_SANDBOX"], start_new_session=True, env=env)
+        try:
+            while proc.poll() is None:
+                if _cancelled(conn, task_id):
+                    return RunResult(False, -15, {}, "任务已取消", blocked=True)
+                if time.monotonic() >= deadline:
+                    return RunResult(False, -15, {}, "执行超时被终止")
+                if os.fstat(stdout.fileno()).st_size > MAX_OUTPUT:
+                    return RunResult(False, 3, {}, "能力输出超过 4 MiB")
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if proc.poll() is None:
+                _stop_group(proc)
+        stdout.seek(0)
+        data = stdout.read(MAX_OUTPUT + 1)
+        if len(data) > MAX_OUTPUT:
+            return RunResult(False, 3, {}, "能力输出超过 4 MiB")
+        try:
+            output = json.loads(data.rstrip().rsplit(b"\n", 1)[-1])
+        except (ValueError, UnicodeError):
+            output = None
+        if not isinstance(output, dict) or not output:
+            return RunResult(False, proc.returncode, {},
+                             f"能力未返回有效 JSON（退出码 {proc.returncode}），请检查依赖与输入")
+        if proc.returncode or output.get("error"):
+            return RunResult(False, proc.returncode, output,
+                             str(output.get("error") or f"能力退出码 {proc.returncode}")[:500])
+        return RunResult(True, 0, output)
+
+
+def run_capability(cap_row, task_id, step_id, payload: dict, timeout_s: int = 300) -> RunResult:
+    if not cap_row:
+        return RunResult(False, 4, {}, "能力未启用")
     conn = connect()
     try:
         return _run_with_conn(conn, cap_row, task_id, step_id, payload, timeout_s)
@@ -48,111 +110,68 @@ def run_capability(
         conn.close()
 
 
-def _run_with_conn(
-    conn,
-    cap_row,
-    task_id: int | None,
-    step_id: int | None,
-    payload: dict,
-    timeout_s: int,
-) -> RunResult:
+def _run_with_conn(conn, cap_row, task_id, step_id, payload, timeout_s):
+    from .environment import worker_env
+
     name, risk, entry = cap_row["name"], cap_row["risk_level"], cap_row["entry"]
-
-    verdict = gateway.check(conn, name, risk, task_id, json.dumps(payload, ensure_ascii=False)[:200])
-    if verdict == "paused":
-        return RunResult(False, 0, {}, "系统处于暂停状态，该能力暂不执行（可在设置中恢复）")
-    if verdict == "pending":
-        return RunResult(False, 0, {}, f"能力 {name}（风险 {risk}）需要你的确认，请在设置页批准后重试任务",
-                         pending_approval=True)
-    if verdict == "denied":
-        return RunResult(False, 0, {}, f"能力 {name} 的执行已被拒绝或审批超时")
-
-    # 每次运行独立沙箱与输出目录，互不污染
-    run_stamp = f"t{task_id or 'adhoc'}_{int(time.time() * 1000)}"
-    sandbox = SANDBOX_DIR / name / run_stamp
-    out_dir = RUNS_DIR / run_stamp
-    sandbox.mkdir(parents=True, exist_ok=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    started = time.time()
-    run_id = None
-    with tx(conn):
-        cur = conn.execute(
-            "INSERT INTO runs(task_id, step_id, capability_id, started_at) VALUES(?,?,?,?)",
-            (task_id, step_id, cap_row["id"], int(started)),
-        )
-        run_id = cur.lastrowid
-
-    # 入口解析：_drafts/ 前缀指向数据目录下的适配草稿（生成能力），其余为内置能力
-    if entry.startswith("_drafts/"):
-        script = DATA_DIR / "drafts" / entry[len("_drafts/"):]
-    else:
-        script = CAPABILITIES_DIR / entry
-
-    # 按能力覆写解释器（技术债根治：gpt-researcher 阵营 mcp<2 与 browser-use
-    # 阵营 mcp==2.1.1 在同一 venv 无解——deep_research 拆独立 venv，互不污染）
-    py = os.environ.get(f"ASTER_WORKER_PYTHON_{cap_row['name'].upper()}", str(WORKER_PYTHON))
-    proc = subprocess.Popen(
-        [py, str(script)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True,  # 独立进程组：超时可整组终止
-        env={**os.environ, "ASTER_SANDBOX": str(sandbox)},
-    )
+    if _cancelled(conn, task_id):
+        return RunResult(False, -15, {}, "任务已取消", blocked=True)
     try:
-        stdout, stderr = proc.communicate(json.dumps(payload, ensure_ascii=False), timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        # 先礼后兵：SIGTERM 整组，5 秒后 SIGKILL（取消语义与 PoC-5 的 143 一致）
-        os.killpg(proc.pid, signal.SIGTERM)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-        stdout, stderr = "", "执行超时被终止"
+        script = _entry(entry)
+        version = ""
+        if entry.startswith("_drafts/"):
+            version = gateway.digest(script.read_text(encoding="utf-8"))
+            expected = json.loads(cap_row["descriptor_json"]).get("script_digest")
+            if expected and expected != version:
+                return RunResult(False, 4, {}, "适配代码与已测试版本不符，请重新审阅", blocked=True)
+        fingerprint = gateway.digest([step_id, entry, cap_row["version"], payload, version])
+    except (ValueError, OSError) as exc:
+        return RunResult(False, 4, {}, str(exc))
+    reason = f"运行 {name}（{risk}），请核对本次输入和资源消耗。"
+    verdict, call_id = gateway.authorize(conn, name, risk, task_id, fingerprint, reason)
+    if verdict != "allowed":
+        error = {"paused": "系统已暂停，请先在设置中恢复",
+                 "pending": f"能力 {name}（{risk}）等待确认",
+                 "denied": f"能力 {name} 的执行已被拒绝或审批超时"}[verdict]
+        return RunResult(False, 0, {}, error, pending_approval=verdict == "pending", blocked=True)
 
-    duration_ms = int((time.time() - started) * 1000)
+    started = time.monotonic()
+    with tx(conn):
+        run_id = conn.execute(
+            "INSERT INTO runs(task_id,step_id,capability_id,started_at) VALUES(?,?,?,?)",
+            (task_id, step_id, cap_row["id"], int(time.time()))).lastrowid
+        conn.execute("UPDATE tool_calls SET run_id=?,status='running' WHERE id=?", (run_id, call_id))
+        conn.execute("UPDATE task_steps SET capability_id=? WHERE id=?", (cap_row["id"], step_id))
 
-    # 输出协议：stdout 最后一行 JSON 为结果体；此前允许 worker 打印日志行
-    output, error = {}, stderr.strip()
-    for line in reversed((stdout or "").strip().splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                output = json.loads(line)
-                break
-            except json.JSONDecodeError:
-                continue
-    ok = proc.returncode == EXIT_OK and bool(output)
-
-    # 大输出落盘，库里只存引用（PRD §16.2 交付物管理）
-    output_path = out_dir / "result.json"
-    output_path.write_text(json.dumps(output, ensure_ascii=False, indent=2), encoding="utf-8")
-
+    try:
+        sandbox = SANDBOX_DIR / f"t{task_id or 'adhoc'}_{uuid4().hex}"
+        sandbox.mkdir(parents=True)
+        py = os.environ.get(f"ASTER_WORKER_PYTHON_{name.upper()}", str(WORKER_PYTHON))
+        env = worker_env(name, sandbox, entry.startswith("_drafts/"))
+        result = _invoke(conn, task_id, [py, str(script)], env, payload, timeout_s)
+        if result.output:
+            result.output_path = write_result(task_id, result.output)
+    except FileNotFoundError:
+        result = RunResult(False, 2, {}, f"能力 {name} 启动失败，请检查 Python 解释器和安装路径")
+    except RuntimeError:
+        result = RunResult(False, 2, {}, f"能力 {name} 未就绪，请检查模型配置与扩展依赖")
+    except (OSError, ValueError) as exc:
+        result = RunResult(False, 2, {}, f"能力 {name} 运行失败（{type(exc).__name__}），请检查配置和依赖")
+    result.duration_ms = int((time.monotonic() - started) * 1000)
+    now = int(time.time())
+    state = "success" if result.ok else "cancelled" if result.blocked else "failed"
     with tx(conn):
         conn.execute(
-            "UPDATE runs SET exit_code=?, duration_ms=?, output_path=?, error=?, finished_at=? WHERE id=?",
-            (proc.returncode, duration_ms, str(output_path), error[:500] or None, int(time.time()), run_id),
-        )
-        conn.execute(
-            "UPDATE tool_calls SET status=?, finished_at=? WHERE id=( "
-            "SELECT id FROM tool_calls WHERE run_id=? ORDER BY id DESC LIMIT 1)",
-            ("success" if ok else "failed", int(time.time()), run_id),
-        )
-        # 能力表现统计（Stage 3 路由降权的依据）
-        conn.execute(
-            "INSERT INTO capability_stats(capability_id, calls, ok, avg_ms, updated_at) "
-            "VALUES(?,?,?,?,?) ON CONFLICT(capability_id) DO UPDATE SET "
-            "calls=calls+1, ok=ok+excluded.ok, "
-            "avg_ms=CAST((avg_ms*calls+excluded.avg_ms)/(calls+1) AS INTEGER), "
-            "updated_at=excluded.updated_at",
-            (cap_row["id"], 1, 1 if ok else 0, duration_ms, int(time.time())),
-        )
-    if not ok and not error:
-        # worker 在 stdout JSON 里自带 error 字段时优先透传（比"exit=N"可读）
-        if isinstance(output, dict) and output.get("error"):
-            error = str(output["error"])
-        else:
-            error = f"能力 {name} 执行失败（exit={proc.returncode}）"
-    log.info("能力 %s 完成 ok=%s duration=%sms", name, ok, duration_ms)
-    return RunResult(ok, proc.returncode, output, error, duration_ms,
-                     output_path=str(output_path))
+            "UPDATE runs SET exit_code=?,duration_ms=?,output_path=?,error=?,finished_at=? WHERE id=?",
+            (result.exit_code, result.duration_ms, result.output_path or None, result.error or None, now, run_id))
+        conn.execute("UPDATE tool_calls SET status=?,finished_at=? WHERE id=?", (state, now, call_id))
+        if state != "cancelled":
+            conn.execute(
+                "INSERT INTO capability_stats(capability_id,calls,ok,avg_ms,updated_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(capability_id) DO UPDATE SET "
+                "calls=calls+1, ok=ok+excluded.ok, "
+                "avg_ms=CAST((avg_ms*calls+excluded.avg_ms)/(calls+1) AS INTEGER), "
+                "updated_at=excluded.updated_at",
+                (cap_row["id"], 1, int(result.ok), result.duration_ms, now))
+    log.info("能力 %s 状态=%s 用时=%sms", name, state, result.duration_ms)
+    return result

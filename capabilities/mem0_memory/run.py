@@ -10,16 +10,12 @@ from pathlib import Path
 
 def _mem():
     # mem0 2.x 的自定义端点走环境变量（BaseLlmConfig 无 base_url 字段，实测结论）
-    env = json.loads((Path.home() / ".claude/settings.json").read_text()).get("env", {})
-    os.environ["ANTHROPIC_BASE_URL"] = env.get("ANTHROPIC_BASE_URL",
-                                               "https://open.bigmodel.cn/api/anthropic")
-    os.environ["ANTHROPIC_AUTH_TOKEN"] = env["ANTHROPIC_AUTH_TOKEN"]
     from mem0 import Memory
     return Memory.from_config({
-        "llm": {"provider": "litellm", "config": {"model": "anthropic/glm-4.7", "temperature": 0}},
+        "llm": {"provider": "litellm", "config": {"model": "anthropic/" + os.environ["ASTER_MODEL"], "temperature": 0}},
         "embedder": {"provider": "huggingface", "config": {"model": "BAAI/bge-small-zh-v1.5"}},
         "vector_store": {"provider": "chroma",
-                         "config": {"collection_name": "aster_mem0", "path": "data/mem0_store"}},
+                         "config": {"collection_name": "aster_mem0", "path": str(Path(os.environ["ASTER_DATA_DIR"]) / "mem0_store")}},
     })
 
 
@@ -44,7 +40,7 @@ def main() -> int:
         print(json.dumps(out, ensure_ascii=False))
         return 0
     except Exception as e:
-        print(json.dumps({"error": f"mem0 操作失败：{e}"}, ensure_ascii=False))
+        print(json.dumps({"error": f"mem0 操作失败：{type(e).__name__}"}, ensure_ascii=False))
         return 2
 
 

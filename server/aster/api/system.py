@@ -11,30 +11,31 @@ router = APIRouter(tags=["system"])
 def status() -> dict:
     conn = connect()
     try:
-        from ..providers import router as provider
+        info = _safe_provider_info()
         # 启用数＝status='active' 的能力条数（enable/disable 端点即写 active/disabled）
         enabled = conn.execute(
             "SELECT COUNT(*) FROM capabilities WHERE status='active'"
         ).fetchone()[0]
         return {
             "paused": gateway.is_paused(conn),
-            "provider_ready": provider.available(),
-            "provider": _safe_provider_info(conn),
+            "provider_ready": info["has_key"],
+            "provider": info,
             "enabledCapabilities": enabled,
-            "db": str(__import__("aster.config", fromlist=["DB_PATH"]).DB_PATH),
         }
     finally:
         conn.close()
 
 
-def _safe_provider_info(conn) -> dict:
+def _safe_provider_info() -> dict:
     """只暴露非敏感信息：是否有密钥、端点域名、模型名"""
     from ..providers.router import provider_config
     cfg = provider_config()
-    key = cfg["api_key"]
-    base = cfg["base_url"] or "官方默认"
-    return {"has_key": bool(key), "key_tail": key[-4:] if key else "", "base_url": base,
-            "model": cfg["model"]}
+    from urllib.parse import urlsplit
+    try:
+        host = urlsplit(cfg["base_url"]).hostname or "官方默认"
+    except ValueError:
+        host = "端点无效"
+    return {"has_key": bool(cfg["api_key"]), "base_url": host, "model": cfg["model"]}
 
 
 @router.post("/system/pause")
@@ -62,6 +63,7 @@ def resume() -> dict:
 def approvals(status: str = "pending") -> list[dict]:
     conn = connect()
     try:
+        gateway.expire_stale(conn)
         if status == "pending":
             rows = conn.execute(
                 "SELECT a.id, a.risk, a.reason, a.requested_at, tc.capability, tc.task_id "
@@ -86,7 +88,7 @@ def decide_approval(aid: int, body: dict) -> dict:
     conn = connect()
     try:
         if not gateway.decide(conn, aid, decision):
-            raise HTTPException(404, "审批单不存在")
+            raise HTTPException(409, "审批单不存在、已处理或已超时，请刷新后查看")
         return {"ok": True}
     finally:
         conn.close()

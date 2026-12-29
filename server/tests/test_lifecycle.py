@@ -48,7 +48,7 @@ def test_lifecycle_happy_path_needs_artifacts(conn):
 
 
 def test_illegal_lifecycle_jump(conn):
-    cid = pipeline.register_candidate(conn, "https://github.com/a/c")
+    pipeline.register_candidate(conn, "https://github.com/a/c")
     with pytest.raises(lifecycle.IllegalLifecycle):
         lifecycle.transition("discovered", "active")  # 不允许发现即转正
     assert not lifecycle.can_integrate("pending_approval")

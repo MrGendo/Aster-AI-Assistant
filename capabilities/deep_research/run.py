@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 # 报告落盘目录（与服务端 report 伪能力同一位置，走既有下载链路）
-REPORTS_DIR = Path(__file__).resolve().parents[2] / "data" / "reports"
+REPORTS_DIR = Path(os.getenv("ASTER_DATA_DIR", Path(__file__).resolve().parents[2] / "data")) / "reports"
 
 
 def main() -> int:
@@ -31,16 +31,12 @@ def main() -> int:
     report_type = p.get("report_type") or "research_report"
     max_words = min(int(p.get("max_words", 1500)), 3000)
 
-    # GLM 密钥从 claude CLI 设置复用（与 browser_browse 同源），不落代码
-    env = json.loads((Path.home() / ".claude/settings.json").read_text()).get("env", {})
-    os.environ["ANTHROPIC_BASE_URL"] = env.get("ANTHROPIC_BASE_URL",
-                                               "https://open.bigmodel.cn/api/anthropic")
-    os.environ["ANTHROPIC_API_KEY"] = env["ANTHROPIC_AUTH_TOKEN"]
+    # 模型凭证和端点由执行器按需传入
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1,open.bigmodel.cn,hf-mirror.com"
     os.environ.update({
-        "FAST_LLM": "anthropic:glm-4.7",
-        "SMART_LLM": "anthropic:glm-4.7",
-        "STRATEGIC_LLM": "anthropic:glm-4.7",
+        "FAST_LLM": "anthropic:" + os.environ["ASTER_MODEL"],
+        "SMART_LLM": "anthropic:" + os.environ["ASTER_MODEL"],
+        "STRATEGIC_LLM": "anthropic:" + os.environ["ASTER_MODEL"],
         # 本地嵌入：mem0 已装 sentence-transformers + 本地 bge 权重，免 key 免网
         "EMBEDDING": "huggingface:BAAI/bge-small-zh-v1.5",
         "RETRIEVER": "duckduckgo",
@@ -98,7 +94,7 @@ def main() -> int:
     try:
         out = asyncio.run(run())
     except Exception as e:
-        print(json.dumps({"error": f"调研失败：{type(e).__name__}: {e}"}, ensure_ascii=False))
+        print(json.dumps({"error": f"调研失败：{type(e).__name__}"}, ensure_ascii=False))
         return 2
     if not (out["report"] or "").strip():
         print(json.dumps({"error": "调研完成但报告为空"}, ensure_ascii=False))

@@ -1,5 +1,4 @@
 # 验证与恢复机制测试：终检触发表 / on_fail 契约 / 重规划校验
-import aster.orchestrator.core as core
 from aster.orchestrator.core import DELIVERY_VERIFY, classify
 import aster.orchestrator.planner as planner_mod
 from aster.orchestrator.planner import validate_plan
@@ -9,7 +8,6 @@ _orig_get_active = planner_mod.registry.get_active
 
 
 def setup_module():
-    core.provider.available = lambda: False
     # validate_plan 经 registry.get_active 查真实库——桩掉：bad_* 视为不存在
     planner_mod.registry.get_active = lambda conn, name: (
         None if "bad" in name else type("Cap", (), {})())

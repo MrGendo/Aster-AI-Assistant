@@ -1,13 +1,8 @@
 # 定时调度测试：时间语义解析 / 触发描述 / 路由命中
 from datetime import datetime, timedelta
 
-import aster.orchestrator.core as core
 from aster.orchestrator.core import classify
 from aster.scheduler import describe_trigger, looks_periodic, parse_when
-
-
-def setup_module():
-    core.provider.available = lambda: False
 
 
 def test_parse_daily_cron():

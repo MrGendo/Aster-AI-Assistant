@@ -1,6 +1,7 @@
 # 发现与评估 API（Stage 2）：候选看板 / 评估 / 草稿 / 隔离测试 / 接入 / 版本 / 巡检
 import json
 import time
+import re
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
@@ -16,8 +17,8 @@ router = APIRouter(tags=["discovery"])
 @router.post("/candidates")
 def submit_candidate(body: dict, bg: BackgroundTasks) -> dict:
     """提交仓库链接：登记候选（幂等）→ 后台跑评估流水线"""
-    url = (body.get("repo_url") or "").strip().rstrip("/")
-    if not url.startswith("https://github.com/"):
+    url = str(body.get("repo_url") or "").strip().rstrip("/")
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url):
         raise HTTPException(422, "需要 https://github.com/<owner>/<repo> 链接")
     conn = connect()
     try:
@@ -86,7 +87,7 @@ def candidate_report(cid: int) -> dict:
 
 @router.post("/candidates/{cid}/scaffold")
 def gen_scaffold(cid: int) -> dict:
-    """生成适配草稿（调用用户 claude 计划；运行草稿另行 L2 审批）"""
+    """生成适配草稿（调用配置的模型；运行草稿另行 L2 审批）"""
     conn = connect()
     try:
         return scaffold.generate(conn, cid)
@@ -99,7 +100,7 @@ def get_draft(cid: int) -> dict:
     from ..integration.scaffold import DRAFT_DIR
     meta = DRAFT_DIR / str(cid) / "meta.json"
     script = DRAFT_DIR / str(cid) / "adapter.py"
-    if not meta.exists():
+    if not meta.is_file() or not script.is_file():
         raise HTTPException(404, "草稿不存在")
     return json.loads(meta.read_text()) | {"script": script.read_text()}
 
@@ -127,44 +128,10 @@ def integrate(cid: int) -> dict:
     """正式接入：candidate→capability（首个版本），生命周期走完并登记版本历史"""
     conn = connect()
     try:
-        cand = conn.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()
-        if not cand:
-            raise HTTPException(404, "候选不存在")
-        if cand["lifecycle"] != lifecycle.PENDING_APPROVAL:
-            raise HTTPException(409, f"候选处于 {cand['lifecycle']}，须先完成隔离测试并等待批准")
-        from ..integration.scaffold import DRAFT_DIR
-        meta = json.loads((DRAFT_DIR / str(cid) / "meta.json").read_text())
-
-        # 产物入库为 capability（candidate 状态）+ 版本记录；随后置 active 并完成生命周期
-        now = int(time.time())
-        name = meta["name"]
-        with tx(conn):
-            conn.execute(
-                "INSERT OR IGNORE INTO capabilities(name, kind, descriptor_json, status, source, "
-                "version, risk_level, entry, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (name, "tool",
-                 json.dumps({"name": meta.get("title", name), "purpose": meta.get("purpose", ""),
-                             "input": "见 input_example", "output": "worker stdout JSON",
-                             "cost": "本地执行（隔离测试已验证）", "limits": "生成代码，经人工审阅",
-                             "origin": cand["repo_url"]}, ensure_ascii=False),
-                 "candidate", f"github:{cand['repo_url']}", "0.1.0", "L1",
-                 f"_drafts/{cid}/adapter.py", now, now),
-            )
-            cap_id = conn.execute("SELECT id FROM capabilities WHERE name=?", (name,)).fetchone()["id"]
-            conn.execute(
-                "INSERT INTO capability_versions(capability_id, version, entry, descriptor_json, "
-                "status, created_at) VALUES(?,?,?,?,?,?)",
-                (cap_id, "0.1.0", f"_drafts/{cid}/adapter.py",
-                 json.dumps(meta, ensure_ascii=False), "candidate", now),
-            )
-        pipeline.advance(conn, cid, lifecycle.INTEGRATION_VERIFIED)
-        pipeline.advance(conn, cid, lifecycle.ACTIVE)
-        with tx(conn):
-            conn.execute("UPDATE capabilities SET status='active', updated_at=? WHERE id=?",
-                         (now, cap_id))
-            conn.execute("UPDATE capability_versions SET status='active' WHERE capability_id=? "
-                         "AND version='0.1.0'", (cap_id,))
-        return {"ok": True, "capability": name, "note": "已接入为正式能力（首个版本）"}
+        try:
+            return scaffold.activate(conn, cid)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from None
     finally:
         conn.close()
 
@@ -216,7 +183,10 @@ def rollback(name: str, version_id: int) -> dict:
     conn = connect()
     try:
         cap = conn.execute("SELECT * FROM capabilities WHERE name=?", (name,)).fetchone()
-        target = conn.execute("SELECT * FROM capability_versions WHERE id=? AND capability_id=?",
+        if not cap:
+            raise HTTPException(404, "能力不存在")
+        target = conn.execute("SELECT * FROM capability_versions WHERE id=? AND capability_id=? "
+                              "AND status IN ('active','archived')",
                               (version_id, cap["id"])).fetchone()
         if not target:
             raise HTTPException(404, "目标版本不存在")
@@ -246,8 +216,8 @@ def get_watchlist() -> list[dict]:
 
 @router.post("/watchlist")
 def add_watch(body: dict) -> dict:
-    url = (body.get("repo_url") or "").strip().rstrip("/")
-    if not url.startswith("https://github.com/"):
+    url = str(body.get("repo_url") or "").strip().rstrip("/")
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url):
         raise HTTPException(422, "需要 GitHub 仓库链接")
     conn = connect()
     try:
