@@ -21,8 +21,8 @@ _sched: BackgroundScheduler | None = None
 # ---------- 中文时间语义（规则层；LLM 兜底在 api 层） ----------
 _DAILY_RE = re.compile(
     r"每\s*天\s*(?:早上|清晨|上午|下午|晚上|凌晨)?\s*(\d{1,2})\s*[点:：时]\s*(半|(\d{1,2})\s*分?)?")
-_EVERY_MIN_RE = re.compile(r"每\s*(\d+)\s*分钟")
-_EVERY_HOUR_RE = re.compile(r"每\s*(\d+)\s*小时")
+_EVERY_MIN_RE = re.compile(r"每(?:隔)?\s*(\d+)\s*分钟")
+_EVERY_HOUR_RE = re.compile(r"每(?:隔)?\s*(\d+)\s*小时")
 _AFTER_MIN_RE = re.compile(r"(\d+)\s*分钟\s*后")
 _AFTER_HOUR_RE = re.compile(r"(\d+)\s*小时\s*后")
 _DAY_AT_RE = re.compile(r"(今天|明天|后天)?\s*(?:早上|上午|下午|晚上)?\s*(\d{1,2})\s*[点:：时]\s*(半|(\d{1,2})\s*分?)?")
@@ -30,14 +30,14 @@ _ABS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})")
 _PERIODIC_HINT = re.compile(r"每天|每周|每隔|每\s*\d+\s*分钟|每\s*\d+\s*小时|定期")
 
 
-def _minute_tail(m: re.Match) -> int:
+def _minute_tail(m: re.Match, offset=0) -> int:
     """解析"半"/"N分"尾巴为分钟数"""
-    if m.group(2) == "半":
+    if m.group(2 + offset) == "半":
         return 30
-    return int(m.group(3) or 0) if m.group(3) else 0
+    return int(m.group(3 + offset) or 0)
 
 
-def parse_when(text: str) -> dict | None:
+def _parse_when(text: str) -> dict | None:
     """中文时间语义 → trigger_json；规则不中返回 None（由调用方决定 LLM 兜底或报错）"""
     now = datetime.now()
     if m := _DAILY_RE.search(text):
@@ -72,12 +72,42 @@ def parse_when(text: str) -> dict | None:
         if re.search(r"下午|晚上", text) and hour < 12:
             hour += 12
         day_offset = {"明天": 1, "后天": 2}.get(m.group(1) or "", 0)
-        dt = (now + timedelta(days=day_offset)).replace(hour=hour, minute=_minute_tail(m),
+        dt = (now + timedelta(days=day_offset)).replace(hour=hour, minute=_minute_tail(m, 1),
                                                         second=0, microsecond=0)
         if dt <= now:  # 今天的时刻已过 → 顺延明天（打过的闹钟不该哑火）
             dt += timedelta(days=1)
         return {"type": "date", "run_at": dt.timestamp()}
     return None
+
+
+def valid_trigger(tj):
+    if not isinstance(tj, dict):
+        return False
+    if tj.get("type") == "interval":
+        units = [k for k in ("minutes", "hours") if k in tj]
+        return len(units) == 1 and type(tj[units[0]]) is int and 0 < tj[units[0]] <= 525600
+    if tj.get("type") == "cron":
+        hour, minute = tj.get("hour"), tj.get("minute", 0)
+        return type(hour) is int and 0 <= hour < 24 and type(minute) is int and 0 <= minute < 60
+    if tj.get("type") == "date":
+        at = tj.get("run_at")
+        return type(at) in (float, int) and time.time() < at < 253402300800
+    return False
+
+
+def parse_when(text: str) -> dict | None:
+    try:
+        tj = _parse_when(text)
+    except (ValueError, OverflowError, OSError):
+        return None
+    return tj if valid_trigger(tj) else None
+
+
+def execution_goal(goal):
+    """触发器只负责何时执行，后台分类器只接收本次目标。"""
+    for pattern in (_DAILY_RE, _EVERY_MIN_RE, _EVERY_HOUR_RE):
+        goal = pattern.sub("", goal, count=1)
+    return re.sub(r"^(请|帮我|给我|推送|执行|跑一次|[，,：:\s])+", "", goal).strip()
 
 
 def looks_periodic(text: str) -> bool:
@@ -154,8 +184,21 @@ def sync_all() -> None:
     finally:
         conn.close()
     for r in rows:
-        tj = json.loads(r["trigger_json"])
-        next_ts = add(r["id"], tj, bool(r["enabled"]))
+        if not r["enabled"]:
+            continue
+        try:
+            tj = json.loads(r["trigger_json"])
+            if tj.get("type") == "date" and tj.get("run_at", 0) < time.time() - 300:
+                _update_row(r["id"], enabled=0, next_run_at=None)
+                _notify("alarm", f"调度 #{r['id']} 在停机期间已过期，请检查是否需要重新安排")
+                continue
+            if tj.get("type") != "date" and not valid_trigger(tj):
+                raise ValueError
+            next_ts = add(r["id"], tj)
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError, OSError):
+            _update_row(r["id"], enabled=0, next_run_at=None)
+            _notify("alarm", f"调度 #{r['id']} 时间无效，已停用")
+            continue
         if next_ts:
             _update_row(r["id"], next_run_at=next_ts)
 
@@ -187,7 +230,9 @@ def _fire(row_id: int) -> None:
         from .orchestrator import core as orchestrator
         conn = connect()
         try:
-            task_id = orchestrator.create_task(conn, row["goal"])
+            goal = execution_goal(row["goal"]) or row["goal"]
+            intent = orchestrator.classify(goal, scheduled=True)
+            task_id = orchestrator.create_task_with_intent(conn, goal, intent)
         finally:
             conn.close()
         asyncio.run(orchestrator.execute(task_id))  # 线程里新开事件循环（调度线程独立）
@@ -199,11 +244,18 @@ def _fire(row_id: int) -> None:
             _notify("task_done", f"定时任务执行完毕（#{task_id} {st}）：{row['goal'][:40]}\n{summary}", task_id)
     else:
         _notify("alarm", f"⏰ {row['goal']}")
-    # 回写运行状态；一次性（date）触发后自动禁用，防止语义上的"复活"
-    next_ts = add(row_id, tj, enabled=tj["type"] != "date")
-    _update_row(row_id, last_run_at=int(time.time()), last_task_id=task_id,
-                enabled=0 if tj["type"] == "date" else 1,
-                next_run_at=next_ts)
+    # 周期任务已由调度器安排下一轮。重复注册会使触发时间漂移，还会复活执行中被停用的任务。
+    job = _sched.get_job(str(row_id)) if _sched else None
+    next_ts = int(job.next_run_time.timestamp()) if job and job.next_run_time else None
+    conn = connect()
+    try:
+        with tx(conn):
+            conn.execute("UPDATE schedules SET last_run_at=?,last_task_id=?,"
+                         "enabled=CASE WHEN ? THEN 0 ELSE enabled END,"
+                         "next_run_at=CASE WHEN enabled=1 THEN ? ELSE NULL END WHERE id=?",
+                         (int(time.time()), task_id, tj["type"] == "date", next_ts, row_id))
+    finally:
+        conn.close()
 
 
 def _task_status(task_id: int) -> tuple[str, str]:
@@ -245,7 +297,7 @@ def create(kind: str, goal: str, when_text: str, use_llm: bool = True) -> tuple[
                 ).strip()
                 if raw and raw != "null":
                     cand = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-                    if cand.get("type") in ("cron", "interval", "date"):
+                    if valid_trigger(cand):
                         tj = cand
             except Exception:
                 pass  # LLM 兜底失败不阻塞：落到错误引导

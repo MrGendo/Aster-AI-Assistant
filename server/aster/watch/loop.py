@@ -1,6 +1,5 @@
 # watchlist 巡检：自研轻量调度（sleep-loop，沿用既有"自研调度"决策）
 # 变更探测用 git ls-remote（免认证、无限速），变更即生成一条可见任务提醒用户
-import json
 import subprocess
 import threading
 import time
@@ -47,15 +46,18 @@ def check_once() -> int:
     return changed
 
 
-def start() -> None:
+def start() -> threading.Event:
     """启动后台巡检线程（应用启动时调用一次）"""
+    stop = threading.Event()
+
     def _loop():
-        while True:
+        while not stop.is_set():
             try:
                 check_once()
             except Exception as e:  # 巡检永不冒泡打断主服务
                 log.warning("巡检异常: %s", e)
-            time.sleep(CHECK_INTERVAL_S)
+            stop.wait(CHECK_INTERVAL_S)
 
     threading.Thread(target=_loop, daemon=True, name="watch-loop").start()
     log.info("watchlist 巡检已启动（间隔 %ss）", CHECK_INTERVAL_S)
+    return stop

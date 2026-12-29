@@ -95,8 +95,9 @@ async def evaluate(conn: sqlite3.Connection, candidate_id: int) -> dict:
     # 1) 同类发现（主角仓关键词 → gh 搜索，剔除自身）
     meta = json.loads(cand["metadata_json"] or "{}")
     if not meta:
-        meta = (await asyncio.to_thread(gh.search_repos, cand["repo_url"].rsplit("/", 1)[-1], 1)
-                or [{}])[0]
+        matches = await asyncio.to_thread(gh.search_repos, cand["repo_url"].rsplit("/", 1)[-1], 5)
+        meta = next((m for m in matches if m["repo_url"] == cand["repo_url"]),
+                    {"name": cand["repo_url"].rsplit("/", 1)[-1]})
     topic_q = " ".join(meta.get("topics", [])[:3]) or meta.get("name", "")
     peers = [p for p in await asyncio.to_thread(gh.search_repos, topic_q, MAX_PEERS + 1)
              if p["repo_url"] != cand["repo_url"]][:MAX_PEERS]
@@ -119,7 +120,9 @@ async def evaluate(conn: sqlite3.Connection, candidate_id: int) -> dict:
     material = json.dumps({"主角仓": cand["repo_url"], "元数据": meta,
                            "同类仓": peers, "客观质量分": quality,
                            "采集事实": facts}, ensure_ascii=False, indent=1)[:12000]
-    if provider.available():
+    if not facts[cand["repo_url"]].get("verified"):
+        report = _facts_only_report(facts, cand["repo_url"], "主仓事实采集失败")
+    elif provider.available():
         try:
             raw = provider.chat([{"role": "user", "content": material}],
                                 system=REPORT_TEMPLATE, max_tokens=2500)
@@ -143,7 +146,9 @@ async def evaluate(conn: sqlite3.Connection, candidate_id: int) -> dict:
              report.get("reason", ""), report.get("confidence", 0.5), int(time.time())),
         )
     for nxt in (lifecycle.SCREENED, lifecycle.DEEP_ANALYSIS, lifecycle.COMPARED):
-        advance(conn, candidate_id, nxt)
+        current = conn.execute("SELECT lifecycle FROM candidates WHERE id=?", (candidate_id,)).fetchone()
+        if nxt in lifecycle.TRANSITIONS.get(current["lifecycle"], set()):
+            advance(conn, candidate_id, nxt)
     return report
 
 

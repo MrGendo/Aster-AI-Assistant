@@ -1,16 +1,38 @@
 # FastAPI 应用：REST + SSE（任务进度轮询推送）
+import time
+from contextlib import asynccontextmanager, closing
+
+from fastapi import FastAPI
+
 from ..db import connect, migrate
 from ..gateway import core as gateway
-from ..providers import router as provider
 from ..runtime import registry
 from . import caps, chat, discovery, evals, evolution, memories, schedules, system, tasks, todos
 
 
-def create_app() -> "FastAPI":
-    from fastapi import FastAPI
+def create_app() -> FastAPI:
     from fastapi.middleware.cors import CORSMiddleware
 
-    app = FastAPI(title="Aster Platform", version="0.1.0")
+    @asynccontextmanager
+    async def lifespan(app):
+        from .. import scheduler
+        from ..watch import loop
+
+        with closing(connect()) as conn:
+            migrate(conn)
+            registry.ensure_builtin(conn)
+            gateway.expire_stale(conn)
+            _recover(conn)
+            _seed(conn)
+        stop = loop.start()
+        try:
+            scheduler.start()
+            yield
+        finally:
+            stop.set()
+            scheduler.stop()
+
+    app = FastAPI(title="Aster Platform", version="0.2.0", lifespan=lifespan)
     # 本地 Web 前端跨源
     app.add_middleware(
         CORSMiddleware,
@@ -18,27 +40,18 @@ def create_app() -> "FastAPI":
         allow_methods=["*"], allow_headers=["*"],
     )
 
-    @app.on_event("startup")
-    def _startup() -> None:
-        conn = connect()
-        migrate(conn)
-        registry.ensure_builtin(conn)
-        gateway.expire_stale(conn)
-        provider.bootstrap_from_claude_cli(conn)  # 首次启动复用 claude CLI 的 GLM 配置
-        # Stage 4：固定回放集种子（须在 migrate 之后）
-        with conn:
-            for name, goal, ctrl in [
-                ("仓库分析", "分析 https://github.com/asg017/sqlite-vec 的基本情况", 0),
-                ("热点日报", "把这几条热点整理成日报：A 发布新模型；B 发布新模型引起讨论；C 通过新法案", 0),
-                ("对照-文本统计", "统计这段文本的字数：受控进化对照任务", 1),
-            ]:
-                conn.execute("INSERT OR IGNORE INTO replay_set(name, task_goal, is_control) "
-                             "VALUES(?,?,?)", (name, goal, ctrl))
-        conn.close()
-        from ..watch import loop as watch_loop
-        watch_loop.start()  # Stage 2：watchlist 后台巡检
-        from .. import scheduler as job_sched
-        job_sched.start()  # 定时推送/闹钟：启动时从 schedules 表全量重注册
+    # 本地单用户服务。拦截非本机来源发起的浏览器写请求，包括无需预检的表单。
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
+    from starlette.responses import JSONResponse
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+    @app.middleware("http")
+    async def check_origin(request, call_next):
+        origin = request.headers.get("origin")
+        allowed = {str(request.base_url).rstrip("/"), "http://localhost:5173", "http://127.0.0.1:5173"}
+        if request.method not in ("GET", "HEAD", "OPTIONS") and origin and origin not in allowed:
+            return JSONResponse({"detail": "拒绝非本地来源操作"}, status_code=403)
+        return await call_next(request)
 
     app.include_router(tasks.router, prefix="/api")
     app.include_router(caps.router, prefix="/api")
@@ -71,3 +84,32 @@ def create_app() -> "FastAPI":
     if dist.exists():
         app.mount("/", CachedStatic(directory=dist, html=True), name="web")
     return app
+
+def _recover(conn):
+    """单实例启动时收束前次中断的任务。保留产物和等待人工确认的任务，不自动重放副作用。"""
+    from ..orchestrator import core
+    now = int(time.time())
+    for row in conn.execute("SELECT id FROM tasks WHERE status IN "
+                            "('pending','planning','executing','verifying')").fetchall():
+        core._fail(conn, row["id"], "服务在执行期间中断，请核对已有结果后手动重试")
+    with conn:
+        conn.execute("UPDATE runs SET finished_at=?,error='服务中断' WHERE finished_at IS NULL", (now,))
+        conn.execute("UPDATE tool_calls SET finished_at=?,status='failed' "
+                     "WHERE status IN ('running','approved_auto') AND finished_at IS NULL", (now,))
+
+
+def _seed(conn):
+    # 初装时迁移 0009 早于回放集写入。只在空库首次引导，不能复活用户删掉的回归用例。
+    with conn:
+        first = not conn.execute("SELECT 1 FROM replay_set LIMIT 1").fetchone()
+        for name, goal, control in [
+            ("仓库分析", "分析 https://github.com/asg017/sqlite-vec 的基本情况", 0),
+            ("热点日报", "日报：A 发布新模型；B 发布新模型引起讨论；C 通过新法案", 0),
+            ("对照-文本统计", "统计这段文本的字数：受控进化对照任务", 1),
+        ]:
+            conn.execute("INSERT OR IGNORE INTO replay_set(name,task_goal,is_control) VALUES(?,?,?)",
+                         (name, goal, control))
+        if first and not conn.execute("SELECT 1 FROM eval_cases LIMIT 1").fetchone():
+            conn.execute("INSERT INTO eval_cases(capability,name,goal,expect,source,created_at) "
+                         "SELECT '*',name,task_goal,?,'replay_seed',? FROM replay_set",
+                         ("回答切题，包含可检查的事实，不能是空结果、拒绝或报错", int(time.time())))

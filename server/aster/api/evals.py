@@ -25,10 +25,12 @@ def list_cases(capability: str | None = None) -> list[dict]:
 @router.post("/eval/cases")
 def add_case(body: dict) -> dict:
     import time as _t
+    if not all(isinstance(body.get(k, ""), str) for k in ("capability", "name", "goal", "expect", "source")):
+        raise HTTPException(422, "用例字段必须是文本")
     cap = (body.get("capability") or "*").strip()
     name = (body.get("name") or "").strip()
     goal = (body.get("goal") or "").strip()
-    if not name or not goal:
+    if not name or not goal or len(goal) > 4000 or len(name) > 120:
         raise HTTPException(422, "name 与 goal 必填")
     conn = connect()
     try:
@@ -57,7 +59,6 @@ def del_case(cid: int) -> dict:
 @router.post("/eval/run")
 async def run_cases(body: dict, bg: BackgroundTasks) -> dict:
     """执行回归（真实任务通道，费用敏感）。capability 缺省全局 '*'"""
-    from ..orchestrator import core as orch  # noqa: F401（说明：run_eval 内部使用）
     conn = connect()
     try:
         capability = (body.get("capability") or "*").strip()

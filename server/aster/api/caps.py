@@ -58,11 +58,11 @@ def _set_status(name: str, status: str) -> dict:
         from ..db import tx
         with tx(conn):
             cur = conn.execute(
-                "UPDATE capabilities SET status=?, updated_at=? WHERE name=?",
+                "UPDATE capabilities SET status=?, updated_at=? WHERE name=? AND status IN ('active','disabled')",
                 (status, int(time.time()), name),
             )
         if cur.rowcount == 0:
-            raise HTTPException(404, f"能力 {name} 不存在")
+            raise HTTPException(409, f"能力 {name} 不存在或尚未正式接入")
         return {"ok": True, "name": name, "status": status}
     finally:
         conn.close()

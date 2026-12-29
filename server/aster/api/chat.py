@@ -55,7 +55,7 @@ def _todo_list() -> str:
     for i, r in enumerate(rows[:5], 1):
         mark = ""
         if r["due"]:
-            mark = " ⚠️逾期" if r["due"] < today else (f" · 今天到期" if r["due"] == today else "")
+            mark = " ⚠️逾期" if r["due"] < today else (" · 今天到期" if r["due"] == today else "")
         pri = f"[{r['priority']}]" if r["priority"] else ""
         lines.append(f"{i}. {pri}{r['content']}{mark}")
     more = f"（还有 {len(rows) - 5} 条）" if len(rows) > 5 else ""
@@ -63,9 +63,12 @@ def _todo_list() -> str:
 
 
 @router.post("/chat")
-async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
-    message = (body.get("message") or "").strip()
+def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
+    message = body.get("message")
+    message = message.strip() if isinstance(message, str) else ""
     conversation_id = body.get("conversation_id")
+    if conversation_id is not None and (type(conversation_id) is not int or not 0 < conversation_id < 2**63):
+        return {"type": "error", "error": "会话编号无效"}
     if not message or len(message) > 4000:
         return {"type": "error", "error": "消息为空或过长"}
 
@@ -93,62 +96,18 @@ async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
                if row["next_run_at"] else "")
         label = "闹钟已设" if kind == "alarm" else "定时任务已建"
         return {"type": "todo", "reply": f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）"}
-    # 缺口分支（自动进化）：必须在通用任务分支之前——否则 gap 标签会被当成
-    # 普通任务意图建了无执行器的任务（实测踩坑：intent=gap 的任务空转失败）
-    if intent == "gap":
-        if not provider.available():
-            return {"type": "error",
-                    "error": "自动进化需要模型，当前未配置"}
-        conn = connect()
-        try:
-            from ..evolution import autoevolve
-            gap = autoevolve.detect_gap(conn, message) or {"need": message[:60], "query": ""}
-            gap["query"] = autoevolve.sanitize_query(message, gap.get("query", ""))
-            from ..orchestrator import core as _orch
-            task_id = _orch.create_task_with_intent(conn, message, "evolve")
-            with tx(conn):
-                conn.execute("UPDATE tasks SET plan_json=? WHERE id=?",
-                             (json.dumps(gap, ensure_ascii=False), task_id))
-                if conversation_id and conn.execute(
-                        "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
-                    now2 = int(time.time())
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)", (conversation_id, "user", message, now2))
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)",
-                                 (conversation_id, "assistant",
-                                  f"检测到能力缺口：{gap['need']}。已启动自动进化任务 #{task_id}——"
-                                  f"将去 GitHub 搜索（仅吸收 5000★ 以上项目），进度见任务卡", now2))
-        finally:
-            conn.close()
-        bg.add_task(_run, task_id)
-        return {"type": "task", "id": task_id, "conversation_id": conversation_id}
-
-    # 平台需求仅登记人工提案。任务仍可在会话和任务中心跟踪。
-    if intent == "platform":
-        intent = "self_improve"
-
     if intent != "chat":
+        # 一次分类即确定入口，缺口检索留给后台进化任务，避免重复模型调用。
+        intent = {"gap": "evolve", "platform": "self_improve"}.get(intent, intent)
         conn = connect()
         try:
+            cid = chat_svc.get_or_create(conn, conversation_id)
             task_id = orchestrator.create_task_with_intent(conn, message, intent)
-            # 会话留痕：存在活动会话时任务型输入也进历史（恢复会话可见完整过程，
-            # 此前任务卡只在当次对话流里、刷新即失——技术债修复）
-            if conversation_id and conn.execute(
-                    "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
-                now = int(time.time())
-                with tx(conn):
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, "
-                                 "created_at) VALUES(?,?,?,?)",
-                                 (conversation_id, "user", message, now))
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, "
-                                 "created_at) VALUES(?,?,?,?)",
-                                 (conversation_id, "assistant",
-                                  f"已创建任务 #{task_id}，执行进度见对话流，详情在任务中心", now))
+            chat_svc.record_task(conn, cid, message, task_id)
         finally:
             conn.close()
         bg.add_task(_run, task_id)
-        return {"type": "task", "id": task_id, "conversation_id": conversation_id}
+        return {"type": "task", "id": task_id, "conversation_id": cid}
 
     if not provider.available():
         return {"type": "error",
@@ -157,7 +116,10 @@ async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
     conn = connect()
     try:
         cid = chat_svc.get_or_create(conn, conversation_id)
-        reply = chat_svc.converse(conn, cid, message)
+        try:
+            reply = chat_svc.converse(conn, cid, message)
+        except RuntimeError as exc:
+            return {"type": "error", "error": str(exc), "conversation_id": cid}
         return {"type": "chat", "conversation_id": cid, "reply": reply}
     finally:
         conn.close()
@@ -196,13 +158,9 @@ def chat_latest() -> dict:
     """恢复最近会话（首页加载时续聊；无会话返回 null）"""
     conn = connect()
     try:
-        row = conn.execute("SELECT id FROM conversations ORDER BY id DESC LIMIT 1").fetchone()
-        if not row:
-            return {"conversation_id": None, "messages": []}
-        msgs = [dict(m) for m in conn.execute(
-            "SELECT role, content FROM messages WHERE conversation_id=? "
-            "ORDER BY id DESC LIMIT 30", (row["id"],)).fetchall()][::-1]
-        return {"conversation_id": row["id"], "messages": msgs}
+        active = chat_svc.list_conversations(conn, 1)
+        cid = active[0]["id"] if active else None
+        return {"conversation_id": cid, "messages": chat_svc.thread(conn, cid, limit=30) if cid else []}
     finally:
         conn.close()
 

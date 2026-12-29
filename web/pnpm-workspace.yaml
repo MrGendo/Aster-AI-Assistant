@@ -1,3 +1,2 @@
-onlyBuiltDependencies:
-  - vue-demi
-dangerouslyAllowAllBuilds: true
+allowBuilds:
+  vue-demi: true
