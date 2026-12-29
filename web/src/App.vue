@@ -1,7 +1,7 @@
 <script setup>
 // Aster 平台 Phase 1 前端：四个一级页面（PRD §10.2）
 // 视觉基线遵循 PRD §10.7：中性色为主、状态色语义化、清晰层级、无装饰性动画
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import MarkdownIt from "markdown-it";
 import ResultView from "./ResultView.vue";
 
@@ -9,6 +9,12 @@ import ResultView from "./ResultView.vue";
 const md = new MarkdownIt({ html: false, linkify: true });
 const mdHtml = (s) => md.render(s || "");
 
+const examples = [
+  ["比较两个仓库", "比较 https://github.com/pallets/flask 和 https://github.com/fastapi/fastapi", "并行分析依赖、测试与许可"],
+  ["统计文本", "统计这段文本的字数：春风又绿江南岸", "本地计算字数、行数和高频词"],
+  ["整理热点日报", "热点日报：天文台开放预约；城市星图发布；天文台开放预约", "从给定素材去重并生成榜单"],
+  ["设置提醒", "提醒我 30 分钟后休息", "到点在通知中心查看"],
+];
 const tab = ref("home");
 const tasks = ref([]);
 const caps = ref([]);
@@ -17,7 +23,10 @@ const pendingApprovals = ref([]);
 const sys = ref(null);
 const goalText = ref("");
 const detail = ref(null);
-const runningTask = ref(null);
+const streams = new Map();
+const sending = ref(false);
+const connectionError = ref("");
+let refreshTimer;
 // 多轮对话线程（与任务卡并存：任务型输入走任务链，对话型挂线程）
 const convId = ref(null);
 const thread = ref([]);
@@ -56,14 +65,15 @@ async function batchDelete() {
 async function toggleDetail(tid) {
   if (detailId.value === tid) { detailId.value = null; return; }
   detailId.value = tid;
-  detail.value = await api(`/tasks/${tid}`);
+  detail.value = null;
+  await syncTask(tid);
 }
 async function deleteTask(tid) {
   if (!confirm(`确认删除任务 #${tid}？（执行审计记录会保留）`)) return;
   await api(`/tasks/${tid}`, { method: "DELETE" });
   refresh();
 }
-// 历史任务全部收在任务中心；首页只保留对话（用户 2026-11-05 定稿）
+// 首页恢复当前会话关联的任务，任务中心展示全部历史。
 const newMem = ref({ scope: "preference", content: "" });
 // Stage 2：发现与评估
 const cands = ref([]);
@@ -82,36 +92,48 @@ const SCOPE_TEXT = { preference: "偏好", background: "背景", project: "项�
 const isTerminal = (s) => ["completed", "partial", "failed", "cancelled"].includes(s);
 
 async function api(path, opts) {
-  const res = await fetch(`/api${path}`, {
-    headers: { "Content-Type": "application/json" }, ...opts,
-  });
-  return res.ok ? res.json() : { error: (await res.json().catch(() => ({}))).detail || "请求失败" };
+  try {
+    const res = await fetch("/api" + path, { headers: { "Content-Type": "application/json" }, ...opts });
+    const data = await res.json().catch(() => ({}));
+    connectionError.value = "";
+    if (res.ok) return data;
+    const error = typeof data.detail === "string" ? data.detail : "请求失败，请检查输入";
+    if (opts?.method && path !== "/chat") alert(error);
+    return { error };
+  } catch {
+    connectionError.value = "无法连接本地服务，正在尝试恢复";
+    if (opts?.method) return { error: connectionError.value };
+    throw new Error(connectionError.value);
+  }
 }
 
 async function refresh() {
-  tasks.value = await api("/tasks?limit=30");
+  if (searchQuery.value.trim()) await searchTasks();
+  else tasks.value = await api("/tasks?limit=30");
   caps.value = await api("/capabilities");
   memories.value = await api("/memories");
   pendingApprovals.value = await api("/approvals?status=pending");
   sys.value = await api("/system/status");
   cands.value = await api("/candidates");
   proposals.value = await api("/proposals");
+  if (detailId.value) await syncTask(detailId.value);
+  for (const [id, t] of Object.entries(taskCards.value)) {
+    if (!isTerminal(t.status) && !streams.has(Number(id)) && detailId.value !== Number(id)) {
+      await syncTask(Number(id));
+    }
+  }
 }
 
 // 审批：任务详情内联批准并自动重试（此前藏在设置页，用户找不到——实测反馈）
 function approvalsFor(tid) { return pendingApprovals.value.filter((a) => a.task_id === tid); }
 async function approveAndRetry(aid, tid) {
-  const r = await api(`/approvals/${aid}/decide`, { method: "POST", body: JSON.stringify({ decision: "approved" }) });
-  if (r.error) return alert(r.error);
+  const r = await api("/approvals/" + aid + "/decide", { method: "POST", body: JSON.stringify({ decision: "approved" }) });
   await refresh();
-  await retryTask(tid);
-  // 重试后继续跟踪该任务，对话流任务卡实时刷新
-  taskCards.value[tid] = { id: tid, goal: taskCards.value[tid]?.goal || "", status: "pending" };
-  watchTask(tid);
+  if (!r.error && !approvalsFor(tid).length) await retryTask(tid);
 }
 async function rejectApproval(aid) {
-  await api(`/approvals/${aid}/decide`, { method: "POST", body: JSON.stringify({ decision: "rejected" }) });
-  refresh();
+  await api("/approvals/" + aid + "/decide", { method: "POST", body: JSON.stringify({ decision: "rejected" }) });
+  await refresh();
 }
 async function runAnalyze() {
   analyzing.value = true;
@@ -119,8 +141,18 @@ async function runAnalyze() {
   proposals.value = await api("/proposals");
   analyzing.value = false;
 }
-async function runExperiment(id) { await api(`/proposals/${id}/experiment`, { method: "POST" }); proposals.value = await api("/proposals"); }
-async function applyProposal(id) { await api(`/proposals/${id}/apply`, { method: "POST", body: JSON.stringify({}) }); proposals.value = await api("/proposals"); }
+async function runExperiment(id) {
+  if (!confirm("回放会执行真实任务，可能联网并产生模型费用。继续吗？")) return;
+  const r = await api("/proposals/" + id + "/experiment", { method: "POST" });
+  if (r.error) alert(r.error);
+  proposals.value = await api("/proposals");
+}
+async function applyProposal(id) {
+  if (!confirm("确认应用这项规划偏好并执行全局回归？可能联网并产生模型费用。")) return;
+  const r = await api("/proposals/" + id + "/apply", { method: "POST", body: JSON.stringify({ human: true }) });
+  if (r.error) alert(r.error);
+  proposals.value = await api("/proposals");
+}
 async function rollbackProposal(id) { await api(`/proposals/${id}/rollback`, { method: "POST" }); proposals.value = await api("/proposals"); }
 
 // Stage 2：候选评估流
@@ -136,18 +168,33 @@ async function submitCand() {
   candUrl.value = ""; refresh();
 }
 async function openReport(id) { report.value = await api(`/candidates/${id}/report`); }
-async function genScaffold(id) { await api(`/candidates/${id}/scaffold`, { method: "POST" }); }
-async function openDraft(id) { draft.value = await api(`/candidates/${id}/draft`); }
-async function testAdapter(id) { await api(`/candidates/${id}/test_adapter`, { method: "POST" }); refresh(); }
+async function genScaffold(id) {
+  const r = await api("/candidates/" + id + "/scaffold", { method: "POST" });
+  if (r.error) return alert(r.error);
+  await openDraft(id);
+}
+async function openDraft(id) {
+  const r = await api("/candidates/" + id + "/draft");
+  if (r.error) return alert(r.error);
+  draft.value = r;
+}
+async function testAdapter(id) {
+  const r = await api("/candidates/" + id + "/test_adapter", { method: "POST" });
+  await refresh();
+  if (r.pending) tab.value = "settings";
+  else if (r.error) alert(r.error);
+}
 async function integrateCand(id) { await api(`/candidates/${id}/integrate`, { method: "POST" }); refresh(); }
 async function archiveCand(id) { await api(`/candidates/${id}/archive`, { method: "POST", body: JSON.stringify({ reason: "用户手动归档" }) }); refresh(); }
 
 async function submitGoal() {
   const goal = goalText.value.trim();
-  if (!goal) return;
-  goalText.value = "";
-  // 单一入口：服务端分类——任务型在流里开任务卡气泡，对话/待办型进线程
+  if (!goal || sending.value) return;
+  sending.value = true;
   const r = await api("/chat", { method: "POST", body: JSON.stringify({ message: goal, conversation_id: convId.value || undefined }) });
+  sending.value = false;
+  if (r.conversation_id) convId.value = r.conversation_id;
+  if (!r.error && goalText.value.trim() === goal) goalText.value = "";
   if (r.type === "task") {
     thread.value.push({ role: "user", content: goal }, { role: "task", id: r.id });
     taskCards.value[r.id] = { id: r.id, goal, status: "pending" };
@@ -168,29 +215,44 @@ async function submitGoal() {
 
 // 对话流里的任务卡：watchTask 把状态/结果实时写进这里（模板按 thread 里的 id 取）
 const taskCards = ref({});
+async function syncTask(id) {
+  const d = await api("/tasks/" + id);
+  if (!d.id) {
+    if (taskCards.value[id]) taskCards.value[id] = { id, status: "failed", error: "未找到任务记录" };
+    return;
+  }
+  taskCards.value[id] = d;
+  if (detailId.value === id) detail.value = d;
+  if (!isTerminal(d.status) && d.status !== "awaiting_user") watchTask(id);
+}
+
 function watchTask(id) {
-  if (runningTask.value) runningTask.value.close();
-  const es = new EventSource(`/api/tasks/${id}/events`);
-  runningTask.value = es;
+  // 每个任务独立跟踪。连接较多时其余任务由定时刷新接管，给普通 API 保留连接。
+  if (streams.has(id) || streams.size >= 3) return;
+  const es = new EventSource("/api/tasks/" + id + "/events");
+  streams.set(id, es);
+  const stop = () => { es.close(); streams.delete(id); };
   es.onmessage = (ev) => {
     if (ev.data === "[DONE]") {
-      es.close(); runningTask.value = null;
-      api(`/tasks/${id}`).then((d) => { taskCards.value[id] = d; });
+      stop();
       refresh();
     } else {
-      api(`/tasks/${id}`).then((d) => { taskCards.value[id] = d; });
+      syncTask(id);
     }
   };
-  es.onerror = () => { es.close(); runningTask.value = null; };
+  es.onerror = stop;
 }
 
-async function openDetail(id) {
-  detail.value = await api(`/tasks/${id}`);
-  if (!isTerminal(detail.value.status)) setTimeout(() => openDetail(id), 3000);
+async function cancelTask(id) {
+  await api("/tasks/" + id + "/cancel", { method: "POST" });
+  await syncTask(id);
+  refresh();
 }
-
-async function cancelTask(id) { await api(`/tasks/${id}/cancel`, { method: "POST" }); refresh(); openDetail(id); }
-async function retryTask(id) { await api(`/tasks/${id}/retry`, { method: "POST" }); refresh(); watchTask(id); }
+async function retryTask(id) {
+  const r = await api("/tasks/" + id + "/retry", { method: "POST" });
+  if (!r.error) await syncTask(id);
+  refresh();
+}
 async function toggleCap(name, status) {
   await api(`/capabilities/${name}/${status === "active" ? "disable" : "enable"}`, { method: "POST" });
   refresh();
@@ -272,6 +334,7 @@ function evalBadge(name) {
   return `${passed}/${mine.length} 用例`;
 }
 async function runEval(name) {
+  if (!confirm("回归会执行真实任务，可能联网并产生模型费用。继续吗？")) return;
   const r = await api("/eval/run", { method: "POST", body: JSON.stringify({ capability: name }) });
   alert(r.error ? `回归失败：${r.error}` : `回归完成：通过率 ${r.pass_rate}，质量 ${r.quality_pass_rate}`);
   loadEval();
@@ -336,13 +399,21 @@ async function delConversation(cid) {
   if (convId.value === cid) { convId.value = null; thread.value = []; }
   loadConvList();
 }
+function restoreThread(messages) {
+  thread.value = messages.map((m) => {
+    if (m.role !== "task") return m;
+    const id = Number(m.content);
+    taskCards.value[id] = { id, status: "pending" };
+    syncTask(id);
+    return { role: "task", id };
+  });
+}
 async function openConversation(cid) {
   if (!cid) return;
   convId.value = cid;
   convPanel.value = false;
-  const d = await api(`/chat/${cid}`);
-  thread.value = d.messages.map((m) => ({ role: m.role, content: m.content }));
-  // 任务卡历史的上下文在当次对话流，历史会话里只呈现文字往来（任务详情在任务中心）
+  const d = await api("/chat/" + cid);
+  if (convId.value === cid) restoreThread(d.messages || []);
 }
 
 // 对话流自动滚底（学 chatgpt-web：新消息永远在视野内）
@@ -359,13 +430,17 @@ onMounted(() => {
   loadNotifications();
   // 恢复最近会话（多轮上下文连续；任务卡历史在任务中心）
   api("/chat/latest").then((d) => {
-    if (d && d.conversation_id) {
+    if (d?.conversation_id && !thread.value.length && !sending.value) {
       convId.value = d.conversation_id;
-      thread.value = (d.messages || []).map((m) => ({ role: m.role, content: m.content }));
+      restoreThread(d.messages || []);
     }
   });
   // 待审批/任务状态/通知自动刷新：否则审批角标与闹钟不出现（实测反馈）
-  setInterval(() => { refresh(); loadNotifications(); }, 5000);
+  refreshTimer = setInterval(() => { refresh(); loadNotifications(); }, 5000);
+});
+onUnmounted(() => {
+  clearInterval(refreshTimer);
+  streams.forEach((es) => es.close());
 });
 // 切到待办页时重拉：在首页对话里加的待办否则看不到（实测踩坑）
 watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSchedules();
@@ -402,12 +477,13 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
     </nav>
 
     <main>
+      <p v-if="connectionError" class="err" role="alert">{{ connectionError }}</p>
       <!-- 首页 = 主战场：输入 → 执行流程 → 审批 → 结果，一条流全在这（用户实测反馈重构） -->
       <!-- 首页 = 纯对话（学 chatgpt-web/lobe-chat 三段式：消息流+底部输入+自动滚底） -->
       <section v-if="tab === 'home'" class="chat-home">
         <div class="chat-top">
           <span class="chat-title">对话</span>
-          <span class="hint">任务类输入自动走能力 · 结果以任务卡呈现在流里 · 全量历史在任务中心</span>
+          <span class="hint">{{ sys?.provider_ready ? "查看执行进度和交付结果" : "无需模型即可统计文本、比较仓库或设置提醒" }}</span>
           <button class="ghost" @click="convPanel = !convPanel; loadConvList()">历史会话</button>
           <button v-if="convId" class="ghost" @click="newConversation">新对话</button>
         </div>
@@ -425,11 +501,11 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
         </div>
         <div class="chat-scroll" ref="chatScroll">
           <div v-if="!thread.length" class="chat-empty">
-            <p>试试：</p>
-            <p>· 粘贴 GitHub 仓库链接，如 https://github.com/asg017/sqlite-vec</p>
-            <p>· 深度调研：MCP 生态 2026 现状</p>
-            <p>· 帮我加个待办：明天整理周报 (A)</p>
-            <p>· 提醒我 30 分钟后休息 · 每天早上 9 点给我热点日报</p>
+            <h1>今天想完成什么？</h1>
+            <p>选择一个示例，编辑后发送</p>
+            <button v-for="sample in examples" :key="sample[0]" @click="goalText = sample[1]">
+              <b>{{ sample[0] }}</b><span>{{ sample[2] }}</span>
+            </button>
           </div>
           <template v-for="(m, i) in thread" :key="i">
             <div v-if="m.role === 'user'" class="bub user">{{ m.content }}</div>
@@ -441,7 +517,13 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
                   {{ taskCards[m.id].status === 'executing' ? '▸ 执行中' :
                      STATUS_TEXT[taskCards[m.id].status] || taskCards[m.id].status }}
                 </span>
-                <button class="ghost tiny" @click="tab = 'tasks'; toggleDetail(m.id)">详情</button>
+                <span>
+                  <button v-if="!isTerminal(taskCards[m.id].status)" class="tiny"
+                          :disabled="!!taskCards[m.id].cancel_requested" @click="cancelTask(m.id)">
+                    {{ taskCards[m.id].cancel_requested ? "正在停止" : "取消" }}
+                  </button>
+                  <button class="ghost tiny" @click="tab = 'tasks'; detailId = null; toggleDetail(m.id)">详情</button>
+                </span>
               </div>
               <div class="task-goal">{{ taskCards[m.id].goal }}</div>
               <!-- 紧凑步骤列表：进度与流程在聊天卡内实时可见（自动进化/多步任务） -->
@@ -456,10 +538,16 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
               <div v-for="a in approvalsFor(m.id)" :key="a.id" class="approval-inline">
                 <span>{{ a.reason }}</span>
                 <span>
-                  <button class="primary tiny" @click="approveAndRetry(a.id, m.id)">批准并继续</button>
+                  <button v-if="a.capability.startsWith('adapter:')" class="tiny" @click="tab = 'disc'; openDraft(a.capability.split(':')[1])">查看草稿</button>
+                  <button class="primary tiny" :disabled="taskCards[m.id].status !== 'awaiting_user'" @click="approveAndRetry(a.id, m.id)">
+                    {{ approvalsFor(m.id).length > 1 ? "批准此项" : "批准并继续" }}
+                  </button>
                   <button class="tiny" @click="rejectApproval(a.id)">拒绝</button>
                 </span>
               </div>
+              <p v-if="taskCards[m.id].error" :class="isTerminal(taskCards[m.id].status) ? 'err' : 'hint'">
+                {{ taskCards[m.id].error }}
+              </p>
               <template v-if="isTerminal(taskCards[m.id].status)">
                 <div v-if="taskCards[m.id].result_summary" class="md task-sum"
                      v-html="mdHtml(String(taskCards[m.id].result_summary).slice(0, 600))"></div>
@@ -467,17 +555,17 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
                   <a :href="`/api/tasks/${m.id}/file`" download><button class="tiny">下载产物</button></a>
                 </div>
                 <div class="row" v-if="['failed','cancelled','partial'].includes(taskCards[m.id].status)">
-                  <button class="tiny" @click="retryTask(m.id); watchTask(m.id)">重试</button>
+                  <button class="tiny" @click="retryTask(m.id)">重试</button>
                 </div>
               </template>
             </div>
           </template>
         </div>
         <div class="chat-input">
-          <textarea v-model="goalText" rows="2"
+          <textarea v-model="goalText" rows="2" maxlength="4000" aria-label="任务目标"
                     placeholder="描述目标 / 提问 / 加待办 / 设提醒…（Enter 发送，Shift+Enter 换行）"
                     @keydown.enter.exact.prevent="submitGoal"></textarea>
-          <button class="primary" @click="submitGoal">发送</button>
+          <button class="primary" :disabled="sending || !goalText.trim()" @click="submitGoal">{{ sending ? "发送中" : "发送" }}</button>
         </div>
       </section>
 
@@ -643,8 +731,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
               <span v-if="c.recommendation" class="tag rec">建议：{{ c.recommendation }}</span></div>
             <div>
               <button @click="openReport(c.id)">报告</button>
-              <button v-if="c.lifecycle === 'compared'" @click="genScaffold(c.id); openDraft(c.id)">生成适配草稿</button>
-              <button v-if="draft && c.lifecycle === 'compared'" @click="openDraft(c.id)">看草稿</button>
+              <button v-if="c.lifecycle === 'compared'" @click="genScaffold(c.id)">生成适配草稿</button>
+              <button v-if="c.lifecycle === 'compared'" @click="openDraft(c.id)">看草稿</button>
               <button v-if="['compared','integration_eval'].includes(c.lifecycle)" @click="testAdapter(c.id)">隔离测试</button>
               <button v-if="c.lifecycle === 'pending_approval'" class="primary" @click="integrateCand(c.id)">批准接入</button>
               <button class="ghost" v-if="c.lifecycle !== 'archived'" @click="archiveCand(c.id)">归档</button>
@@ -661,6 +749,7 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
         </div>
         <div v-if="draft" class="card">
           <div class="row spread"><b>适配草稿（须人工审阅后才可隔离测试）</b><button class="ghost" @click="draft = null">关闭</button></div>
+          <p>依赖 {{ draft.requirements?.join("、") || "无" }}</p>
           <pre class="result">{{ draft.script }}</pre>
         </div>
       </section>
@@ -683,7 +772,7 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
             </div>
             <div>
               <button v-if="p.status === 'draft'" @click="runExperiment(p.id)">回放实验</button>
-              <button v-if="['draft', 'experimented'].includes(p.status)" class="primary" @click="applyProposal(p.id)">应用</button>
+              <button v-if="['approved', 'experimented'].includes(p.status)" class="primary" @click="applyProposal(p.id)">应用</button>
               <button v-if="p.status === 'applied'" @click="rollbackProposal(p.id)">回滚</button>
             </div>
           </div>
@@ -708,12 +797,27 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
             <button @click="togglePause">{{ sys?.paused ? "恢复运行" : "紧急停止" }}</button>
           </div>
           <p v-if="sys" class="meta">
-            模型：{{ sys.provider.model }}（{{ sys.provider.base_url }}）· 密钥 …{{ sys.provider.key_tail || "未配置" }}
+            模型：{{ sys.provider.model }}（{{ sys.provider.base_url }}）· {{ sys.provider_ready ? "已配置" : "未配置" }}
           </p>
           <!-- 启用能力数随 /system/status 一起返回，refresh() 时自动更新 -->
-          <p v-if="sys" class="meta">启用能力：{{ sys.enabledCapabilities ?? 0 }} 个</p>
+          <p v-if="sys" class="meta">已启用 {{ sys.enabledCapabilities ?? 0 }} 个能力，部分能力需要单独安装依赖。</p>
+          <p v-if="sys" class="meta">平台自改{{ sys.self_improve_enabled ? "已启用" : "已关闭" }} · 自动安装依赖{{ sys.auto_install_enabled ? "已启用" : "已关闭" }}</p>
+          <p v-if="sys && !sys.provider_ready" class="hint">需要对话或多步规划时，请在启动环境配置 ANTHROPIC_API_KEY 和 ASTER_MODEL 后重启。</p>
         </div>
 
+        <div class="card">
+          <b>待审批操作</b>
+          <p v-if="!pendingApprovals.length" class="hint">当前没有待审批操作</p>
+          <div v-for="a in pendingApprovals" :key="a.id" class="approval-box">
+            <p>{{ a.risk }} · {{ a.reason }}</p>
+            <button v-if="a.task_id" @click="tab = 'tasks'; detailId = null; toggleDetail(a.task_id)">查看任务并审批</button>
+            <template v-else>
+              <button v-if="a.capability.startsWith('adapter:')" @click="tab = 'disc'; openDraft(a.capability.split(':')[1])">审阅草稿</button>
+              <button @click="decideApproval(a.id, 'approved')">批准一次，返回发现页执行测试</button>
+            </template>
+            <button @click="rejectApproval(a.id)">拒绝</button>
+          </div>
+        </div>
         <div class="card">
           <b>记忆（用户可查看、修改、删除）</b>
           <div class="row">
@@ -738,7 +842,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
 :root { --bg: #f7f7f8; --card: #fff; --line: #e5e5e8; --text: #1d1d1f; --dim: #86868b;
         --accent: #316ef3; --ok: #2f9e63; --run: #316ef3; --warn: #d97a06; --err: #d64545; }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #1e1e20; --card: #2a2a2d; --line: #3a3a3e; --text: #e8e8ea; --dim: #98989d; } }
+  :root { --bg: #1e1e20; --card: #2a2a2d; --line: #3a3a3e; --text: #e8e8ea; --dim: #aeafb5;
+          --ok: #61c58a; --run: #8daeff; --warn: #f3b461; --err: #ff8282; } }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text);
        font: 14px/1.6 -apple-system, "PingFang SC", sans-serif; }
@@ -752,14 +857,23 @@ body { margin: 0; background: var(--bg); color: var(--text);
 .side-status { margin-top: auto; font-size: 12px; color: var(--dim); }
 .side-status.warn { color: var(--warn); }
 .badge { background: var(--warn); color: #fff; border-radius: 8px; padding: 0 6px; margin-left: 4px; }
-main { flex: 1; padding: 28px 36px; max-width: 860px; }
+main { flex: 1; min-width: 0; padding: 28px 36px; max-width: 980px; margin-inline: auto; }
 /* 首页对话区：占满视口高三段式（消息流滚动 + 输入常底），学 chatgpt-web */
 .chat-home { display: flex; flex-direction: column; height: calc(100vh - 56px); margin: -28px -36px; padding: 0 36px; }
 .chat-top { display: flex; align-items: center; gap: 12px; padding: 14px 0 10px; border-bottom: 1px solid var(--line); }
 .chat-top .chat-title { font-weight: 700; font-size: 16px; }
 .chat-top .hint { flex: 1; }
 .chat-scroll { flex: 1; overflow-y: auto; padding: 16px 4px; display: flex; flex-direction: column; gap: 10px; }
-.chat-empty { margin: auto; color: var(--dim); text-align: center; }
+.chat-empty { margin: auto; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; max-width: 600px; width: 100%; }
+.chat-empty h1, .chat-empty p { grid-column: 1/-1; margin: 0; }
+.chat-empty h1 { font-size: 24px; }
+.chat-empty p { color: var(--dim); margin-bottom: 8px; }
+.chat-empty button { display: grid; text-align: left; padding: 16px; gap: 5px; }
+.chat-empty button:hover { border-color: var(--accent); }
+.chat-empty button span { font-size: 13px; color: var(--dim); }
+button:disabled { opacity: .58; cursor: default; }
+.task-bub, .bub, .card { overflow-wrap: anywhere; flex-shrink: 0; }
+.st.partial { color: var(--warn); }
 .bub { max-width: 76%; padding: 9px 14px; border-radius: 14px; font-size: 14px; white-space: pre-wrap; }
 .bub.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
 .bub.bot { align-self: flex-start; background: var(--card); border: 1px solid var(--line); border-bottom-left-radius: 4px; }

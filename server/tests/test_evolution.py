@@ -70,3 +70,14 @@ def test_detect_skips_small_samples(conn):
             "INSERT INTO capability_stats(capability_id, calls, ok, avg_ms, updated_at) "
             "SELECT id, 3, 0, 10, 1 FROM capabilities WHERE name='text_stats'")
     assert evo.detect(conn) == []
+
+
+def test_proposal_changes_planner_and_rolls_back(conn):
+    from aster.orchestrator.planner import _cap_lines
+    before = _cap_lines(conn)
+    pid = _proposal(conn, change={"cap_enabled": ["text_stats"], "route_hint": "只做文本统计"})
+    assert evo.apply(conn, pid)["ok"]
+    after = _cap_lines(conn)
+    assert "只做文本统计" in after and "text_stats" in after and "repo_analysis" not in after
+    assert evo.rollback(conn, pid)["ok"]
+    assert _cap_lines(conn) == before

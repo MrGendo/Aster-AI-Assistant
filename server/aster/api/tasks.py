@@ -1,11 +1,14 @@
 # 任务 API：创建/查询/取消/重试 + SSE 进度
 import asyncio
 import json
+import time
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 from fastapi.responses import FileResponse, StreamingResponse
 
 from ..db import connect
+from ..gateway import core as gateway
+from ..runtime.artifacts import artifact_path
 from ..orchestrator import core as orchestrator
 
 router = APIRouter(tags=["tasks"])
@@ -13,11 +16,13 @@ router = APIRouter(tags=["tasks"])
 
 @router.post("/tasks")
 def create_task(body: dict, bg: BackgroundTasks) -> dict:
-    goal = (body.get("goal") or "").strip()
+    goal = body["goal"].strip() if isinstance(body.get("goal"), str) else ""
     if not goal:
         raise HTTPException(422, "goal 不能为空")
     if len(goal) > 4000:
         raise HTTPException(422, "goal 过长")
+    if body.get("project_id") is not None and type(body["project_id"]) is not int:
+        raise HTTPException(422, "project_id 需为整数")
     conn = connect()
     try:
         task_id = orchestrator.create_task(conn, goal, body.get("project_id"))
@@ -32,7 +37,7 @@ async def _run_task(task_id: int) -> None:
 
 
 @router.get("/tasks")
-def list_tasks(status: str | None = None, query: str | None = None, limit: int = 50) -> list[dict]:
+def list_tasks(status: str | None = None, query: str | None = None, limit: int = Query(50, ge=1, le=200)) -> list[dict]:
     """列表：可按状态过滤、按关键词搜目标/结果/错误文本"""
     conn = connect()
     try:
@@ -63,10 +68,12 @@ def get_task(task_id: int) -> dict:
         ).fetchall()
         d = dict(task)
         d["steps"] = [dict(s) for s in steps]
-        if d.get("result_ref"):
+        path = artifact_path(d["result_ref"])
+        d["result_ref"] = path.name if path else None
+        if path and path.suffix == ".json":
             try:
-                d["result_detail"] = json.loads(open(d["result_ref"]).read())
-            except (OSError, json.JSONDecodeError):
+                d["result_detail"] = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
                 pass
         return d
     finally:
@@ -91,76 +98,67 @@ def cancel_task(task_id: int) -> dict:
 
 @router.post("/tasks/{task_id}/retry")
 def retry_task(task_id: int, bg: BackgroundTasks) -> dict:
+    """审批续跑保留原步骤 ID 和完整产物，失败重试清除旧结果，历史运行记录仍可追溯。"""
     conn = connect()
     try:
-        row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not row:
-            raise HTTPException(404, "任务不存在")
-        if row["status"] not in ("failed", "cancelled", "partial", "awaiting_user", "pending"):
-            raise HTTPException(409, "仅失败/取消/部分完成/等待确认/待处理的任务可重试")
-        if orchestrator.is_running(task_id):
-            raise HTTPException(409, "任务正在执行中，等它到终态或审批口再重试")
-        from .. import tsm as tsm_mod
         with conn:
-            # 复用原任务：回置待处理并清掉错误与取消标志（新一次执行的历史在 runs 里可追溯）
-            conn.execute(
-                "UPDATE tasks SET status=?, error=NULL, cancel_requested=0, updated_at=? WHERE id=?",
-                (tsm_mod.PENDING, int(__import__("time").time()), task_id),
-            )
-            # 删步骤前先解绑 runs 引用（网关拦截也落 runs.step_id，直接删会撞外键——与 DELETE 任务同款坑）
-            conn.execute(
-                "UPDATE runs SET step_id=NULL WHERE step_id IN "
-                "(SELECT id FROM task_steps WHERE task_id=?)", (task_id,),
-            )
-            # evolve 意图保留步骤：断点续跑依赖已完成阶段的状态（审批通过后的
-            # 重试若清步骤会重烧搜索/文档/生成五个阶段并循环要审批）
-            _intent = conn.execute("SELECT intent FROM tasks WHERE id=?",
-                                   (task_id,)).fetchone()["intent"]
-            if _intent not in ("evolve", "self_improve"):
-                conn.execute("DELETE FROM task_steps WHERE task_id=?", (task_id,))
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise HTTPException(404, "任务不存在")
+            if orchestrator.is_running(task_id) or row["status"] not in (
+                    "failed", "cancelled", "partial", "awaiting_user"):
+                raise HTTPException(409, "任务未停止或不可重试")
+            resume = row["status"] == "awaiting_user"
+            if resume and conn.execute(
+                "SELECT 1 FROM tool_calls WHERE task_id=? AND status='pending'", (task_id,)
+            ).fetchone():
+                raise HTTPException(409, "请先处理本任务的所有待审批项")
+            flow = row["intent"] in ("evolve", "self_improve")
+            if not resume:
+                gateway.invalidate(conn, task_id)
+                if row["intent"] == "self_improve":
+                    if conn.execute("SELECT 1 FROM task_steps WHERE task_id=? AND seq=6 AND status='done'",
+                                    (task_id,)).fetchone():
+                        raise HTTPException(409, "已进入应用流程，请核对服务状态后另建任务")
+                    conn.execute("UPDATE task_steps SET status='pending' WHERE task_id=? AND seq=5",
+                                 (task_id,))
+            if resume or flow:
+                conn.execute("UPDATE task_steps SET status='pending', error=NULL, finished_at=NULL "
+                             "WHERE task_id=? AND status IN ('running','pending','cancelled','failed') "
+                             "AND (status!='failed' OR ?)", (task_id, flow))
             else:
-                conn.execute("UPDATE task_steps SET status='pending' WHERE task_id=? AND status IN "
-                             "('running','failed')", (task_id,))
-            goal = conn.execute("SELECT goal FROM tasks WHERE id=?", (task_id,)).fetchone()["goal"]
-        bg.add_task(_recreate_and_run, task_id, goal)
+                conn.execute("UPDATE runs SET step_id=NULL WHERE task_id=?", (task_id,))
+                conn.execute("DELETE FROM task_steps WHERE task_id=?", (task_id,))
+                if row["intent"] in orchestrator.TEMPLATES:
+                    cap = orchestrator.TEMPLATES[row["intent"]]
+                    conn.execute("INSERT INTO task_steps(task_id, seq, step_desc) VALUES(?,?,?)",
+                                 (task_id, 1, f"调用能力 {cap}"))
+            conn.execute(
+                "UPDATE tasks SET status='pending',error=NULL,cancel_requested=0,updated_at=?, "
+                "plan_json=?,result_ref=NULL,result_summary=NULL,quality_json=NULL WHERE id=?",
+                (int(time.time()), row["plan_json"] if resume or flow else None, task_id))
+        bg.add_task(_run_task, task_id)
         return {"ok": True, "id": task_id}
     finally:
         conn.close()
 
 
-async def _recreate_and_run(task_id: int, goal: str) -> None:
-    # 简化重试：直接按原目标重新规划执行（沿用同一任务行）。
-    # evolve 例外：保留库内 intent 与已完成步骤——断点续跑（重分类会把进化请求
-    # 重新落到 chat/deep_research，且清步骤=重烧五阶段+循环要审批）
-    import time as _t
-    conn = connect()
-    try:
-        current = conn.execute("SELECT intent FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if current and current["intent"] in ("evolve", "self_improve"):
-            intent = current["intent"]
-        else:
-            intent = orchestrator.classify(goal)
-        with conn:
-            conn.execute("UPDATE tasks SET intent=?, updated_at=? WHERE id=?",
-                         (intent, int(_t.time()), task_id))
-            if intent in orchestrator.TEMPLATES:
-                conn.execute(
-                    "INSERT INTO task_steps(task_id, seq, step_desc, status) VALUES(?,?,?,?)",
-                    (task_id, 1, f"调用能力 {orchestrator.TEMPLATES[intent]}", "pending"),
-                )
-    finally:
-        conn.close()
-    await orchestrator.execute(task_id)
-
-
 def _delete_one(conn, task_id: int) -> None:
     """单任务删除内核（单删/批删共用）：审计行保留，任务/步骤引用置空解除外键"""
+    conn.execute("BEGIN IMMEDIATE")
     row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
+        conn.rollback()
         raise HTTPException(404, f"任务 {task_id} 不存在")
-    if row["status"] in ("executing", "planning", "verifying"):
+    if row["status"] in ("pending", "executing", "planning", "verifying") or orchestrator.is_running(task_id):
+        conn.rollback()
         raise HTTPException(409, f"任务 {task_id} 运行中，请先取消再删除")
     with conn:
+        gateway.invalidate(conn, task_id)
+        conn.execute("UPDATE todos SET task_id=NULL WHERE task_id=?", (task_id,))
+        conn.execute("UPDATE schedules SET last_task_id=NULL WHERE last_task_id=?", (task_id,))
+        conn.execute("UPDATE notifications SET ref_task_id=NULL WHERE ref_task_id=?", (task_id,))
         # 注意 runs.step_id 也引用 task_steps——漏掉它会 FK 失败（实测教训）
         conn.execute("UPDATE runs SET task_id=NULL, step_id=NULL WHERE task_id=?", (task_id,))
         conn.execute("UPDATE tool_calls SET task_id=NULL WHERE task_id=?", (task_id,))
@@ -182,7 +180,8 @@ def delete_task(task_id: int) -> dict:
 def batch_delete(body: dict) -> dict:
     """批量删除：逐个走同一校验（运行中拒绝），单条失败不影响其余，返回逐项结果"""
     ids = body.get("ids") or []
-    if not isinstance(ids, list) or not ids or len(ids) > 200:
+    if (not isinstance(ids, list) or not ids or len(ids) > 200
+            or any(type(i) is not int or not 0 < i < 2**63 for i in ids)):
         raise HTTPException(422, "ids 需为非空数组（≤200）")
     conn = connect()
     results = []
@@ -201,20 +200,27 @@ def batch_delete(body: dict) -> dict:
 
 @router.patch("/tasks/{task_id}")
 def patch_task(task_id: int, body: dict) -> dict:
-    """编辑任务目标（仅非运行中状态；改完可重试生效）"""
-    goal = (body.get("goal") or "").strip()
-    if not goal:
-        raise HTTPException(422, "goal 不能为空")
+    """修改待重试任务时废止旧审批。进化流程有独立的分支或候选，必须另建任务。"""
+    goal = body["goal"].strip() if isinstance(body.get("goal"), str) else ""
+    if not goal or len(goal) > 4000:
+        raise HTTPException(422, "目标需为 1 至 4000 个字符")
     conn = connect()
     try:
-        row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+        row = conn.execute("SELECT status,intent FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "任务不存在")
-        if row["status"] in ("executing", "planning", "verifying"):
-            raise HTTPException(409, "运行中的任务不可编辑")
+        if (row["status"] not in ("failed", "cancelled", "partial", "awaiting_user")
+                or row["intent"] in ("self_improve", "evolve")):
+            raise HTTPException(409, "该任务不可编辑，请另建任务")
+        intent = orchestrator.classify(goal)
         with conn:
-            conn.execute("UPDATE tasks SET goal=?, updated_at=? WHERE id=?",
-                         (goal, int(__import__("time").time()), task_id))
+            updated = conn.execute("UPDATE tasks SET goal=?, intent=?, status='failed', error=?, "
+                                   "plan_json=NULL, result_summary=NULL, result_ref=NULL,quality_json=NULL, "
+                                   "updated_at=? WHERE id=? AND status=?",
+                                   (goal, intent, "目标已修改，请重试", int(time.time()), task_id, row["status"]))
+            if not updated.rowcount:
+                raise HTTPException(409, "任务状态已变化，请刷新")
+            gateway.invalidate(conn, task_id)
         return {"ok": True}
     finally:
         conn.close()
@@ -223,8 +229,6 @@ def patch_task(task_id: int, body: dict) -> dict:
 @router.get("/steps/{step_id}/io")
 def step_io(step_id: int) -> dict:
     """步骤级输入输出明细（trace 视图数据源）：输入取 input_json，输出读落盘文件前 2000 字"""
-    import json as _json
-    from pathlib import Path
     conn = connect()
     try:
         s = conn.execute("SELECT * FROM task_steps WHERE id=?", (step_id,)).fetchone()
@@ -232,11 +236,11 @@ def step_io(step_id: int) -> dict:
             raise HTTPException(404, "步骤不存在")
         output = ""
         if s["output_ref"]:
-            try:
-                raw = Path(s["output_ref"]).read_text(encoding="utf-8", errors="ignore")
-                output = raw[:2000]
-            except OSError:
-                # 计划路径的 output_ref 是内联文本而非文件——直接展示本体
+            path = artifact_path(s["output_ref"])
+            if path:
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    output = stream.read(2000)
+            else:
                 output = str(s["output_ref"])[:2000]
         return {
             "id": s["id"], "seq": s["seq"], "desc": s["step_desc"], "status": s["status"],
@@ -251,18 +255,14 @@ def step_io(step_id: int) -> dict:
 def task_file(task_id: int) -> FileResponse:
     """下载任务的落盘产物（报告/结果 JSON）。路径服务端从库里取并校验在数据目录内——
     不接受客户端传路径，杜绝目录穿越。"""
-    from pathlib import Path
-    from ..config import DATA_DIR
     conn = connect()
     try:
         row = conn.execute("SELECT result_ref FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row or not row["result_ref"]:
             raise HTTPException(404, "该任务无可下载产物")
-        p = Path(row["result_ref"]).resolve()
-        if not str(p).startswith(str(DATA_DIR.resolve())):
-            raise HTTPException(403, "路径越界")
-        if not p.exists():
-            raise HTTPException(404, "文件不存在")
+        p = artifact_path(row["result_ref"])
+        if not p:
+            raise HTTPException(404, "任务产物不存在或路径无效")
         return FileResponse(p, filename=p.name)
     finally:
         conn.close()
@@ -271,8 +271,6 @@ def task_file(task_id: int) -> FileResponse:
 @router.get("/tasks/{task_id}/events")
 async def task_events(task_id: int) -> StreamingResponse:
     """SSE：轮询任务行变化推送（Phase 1 轮询够用，后续换事件总线）"""
-    import time
-
     async def gen():
         last = None
         deadline = time.time() + 3600
@@ -280,20 +278,24 @@ async def task_events(task_id: int) -> StreamingResponse:
             conn = connect()
             try:
                 row = conn.execute(
-                    "SELECT status, result_summary, error, updated_at FROM tasks WHERE id=?",
+                    "SELECT status, cancel_requested, result_summary, error, updated_at, "
+                    "(SELECT group_concat(id || status) FROM task_steps WHERE task_id=tasks.id) "
+                    "AS progress FROM tasks WHERE id=?",
                     (task_id,),
                 ).fetchone()
             finally:
                 conn.close()
-            if row:
-                snap = dict(row)
-                if snap != last:
-                    last = snap
-                    yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
-                from ..tsm import TERMINAL
-                if snap["status"] in TERMINAL:
-                    yield "data: [DONE]\n\n"
-                    return
+            if not row:
+                yield "data: [DONE]\n\n"
+                return
+            snap = dict(row)
+            if snap != last:
+                last = snap
+                yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+            from ..tsm import TERMINAL
+            if snap["status"] in TERMINAL or snap["status"] == "awaiting_user":
+                yield "data: [DONE]\n\n"
+                return
             await asyncio.sleep(1)
 
     return StreamingResponse(gen(), media_type="text/event-stream")

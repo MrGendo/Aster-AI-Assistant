@@ -1,15 +1,12 @@
-# 主 venv 依赖（主板 + L0/L1 能力工人）
-# 注：gpt-researcher 阵营（deep_research）装在独立 venv .venvs/deep_research，
-# 与 browser-use 的 mcp 版本阵营互斥，见 README「快速开始」第 2 步
-fastapi
-uvicorn[standard]
-pydantic
-anthropic
-keyring
-httpx
-jieba
-pytest
-pytest-asyncio
+# 主服务与本地能力。浏览器、语义记忆和深度调研使用各自的可选环境。
+fastapi>=0.115,<1
+uvicorn>=0.30,<1
+pydantic>=2.8,<3
+anthropic>=0.45,<2
+keyring>=25,<26
+httpx>=0.27,<1
+jieba==0.42.1
 apscheduler==3.11.3
-browser-use
-mem0ai
+PyYAML>=6,<7
+pytest>=8,<10
+pytest-asyncio>=0.24,<2

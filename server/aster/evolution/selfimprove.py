@@ -1,192 +1,157 @@
-# 平台自改（self-improve）：平台自身功能需求的自动实现闭环
-# 用户 2026-11-11 需求："放到待办也没有自动进化解决"——补第四档：平台给自己改代码。
-# 安全镣铐（不可协商）：
-#   ① 只在隔离 git 分支上实现，main 上的代码在审批前零改动
-#   ② pytest + 前端构建双门，任一失败废弃分支诚实失败
-#   ③ L2 人工审批看 diff 统计与测试结论，批准才合并
-#   ④ 应用后由守护脚本重建重启并健康检查，失败自动回滚合并并通知
+"""平台自改默认关闭。启用后分两次确认，分别授权实现与应用已测试的提交。"""
 import asyncio
 import json
+import os
 import subprocess
+import sys
 import time
+from pathlib import Path
 
+from .. import tsm
+from ..config import DATA_DIR, LOG_DIR, ROOT
 from ..db import tx
-from ..log import get_logger
+from ..gateway import core as gateway
+from ..providers import router as provider
+from ..runtime.environment import command_env, worker_env
 
-log = get_logger("selfimprove")
-
-STAGES = [
-    ("需求分析", "转成改动说明与验收标准"),
-    ("隔离分支", "git 分支 evolve/self-<任务>，main 零风险"),
-    ("自动实现", "claude 无头在分支上写码"),
-    ("质量门", "pytest + 前端构建，失败即废弃"),
-    ("人工审批", "L2：看 diff 统计与测试结论"),
-    ("应用与重启", "合并 main → 重建 → 重启 → 健康检查"),
-]
+STAGES = ["分析需求", "审批实现并创建独立工作树", "生成代码", "测试和前端构建", "审批提交", "合并与重启"]
 
 
-def _sh(cmd: list[str], cwd: str = None, timeout: int = 120,
-        env: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                          cwd=cwd, env=env)
+def _restart_env():
+    # 重启只恢复 Aster 用到的配置。构建和 Git 命令还会在脚本中单独清空环境。
+    env = command_env("HOME", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME",
+                      "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+                      "ASTER_MODEL", "ASTER_MODEL_DISABLED", "ASTER_PORT", "ASTER_USE_CLAUDE_SETTINGS",
+                      "ASTER_ENABLE_AUTO_INSTALL", "ASTER_ENABLE_SELF_IMPROVE", "ASTER_WORKER_PYTHON",
+                      *(key for key in os.environ if key.startswith("ASTER_WORKER_PYTHON_")))
+    return {**env, "ASTER_DATA_DIR": str(DATA_DIR), "ASTER_SERVER_PYTHON": sys.executable}
 
 
-def ensure_steps(conn, task_id: int) -> None:
+def ensure_steps(conn, task_id):
     if conn.execute("SELECT 1 FROM task_steps WHERE task_id=?", (task_id,)).fetchone():
         return
     with tx(conn):
-        for i, (name, desc) in enumerate(STAGES, 1):
-            conn.execute("INSERT INTO task_steps(task_id, seq, step_desc, status) "
-                         "VALUES(?,?,?,?)", (task_id, i, f"{name}：{desc}", "pending"))
+        conn.executemany("INSERT INTO task_steps(task_id,seq,step_desc) VALUES(?,?,?)",
+                         [(task_id, i, name) for i, name in enumerate(STAGES, 1)])
 
 
-async def run(conn, task_id: int, message: str) -> None:
-    """自改主体：六阶段推进；审批后由守护脚本完成应用与重启（本进程会被重启，
-    所以阶段6的收尾状态由脚本回写——任务可能停在 executing，重启后健康即成功）。"""
-    from .. import tsm
-    from ..config import ROOT
+async def run(conn, task_id, message):
     from ..orchestrator import core as orch
-    from ..providers import router as provider
 
-    def _row(seq):
-        return conn.execute("SELECT * FROM task_steps WHERE task_id=? AND seq=?",
-                            (task_id, seq)).fetchone()
-
-    def _done(seq, out=""):
-        with tx(conn):
-            conn.execute("UPDATE task_steps SET status='done', output_ref=?, finished_at=? "
-                         "WHERE id=?", (str(out)[:2000], int(time.time()), _row(seq)["id"]))
-
-    def _fail(seq, reason):
-        with tx(conn):
-            conn.execute("UPDATE task_steps SET status='failed', error=?, finished_at=? WHERE id=?",
-                         (reason, int(time.time()), _row(seq)["id"]))
-        orch._fail(conn, task_id, f"阶段「{STAGES[seq - 1][0]}」失败：{reason}")
-
-    ctx = json.loads(conn.execute("SELECT plan_json FROM tasks WHERE id=?",
-                                  (task_id,)).fetchone()["plan_json"] or "{}")
+    if os.getenv("ASTER_ENABLE_SELF_IMPROVE") != "1":
+        return orch._fail(conn, task_id, "平台自改默认关闭，未修改代码")
     branch = f"evolve/self-{task_id}"
+    base_dir = DATA_DIR / "self_improve" / str(task_id)
+    tree = base_dir / "worktree"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    env = worker_env(base_dir)
+    env["ASTER_MODEL_DISABLED"] = "1"
+    ctx = json.loads(conn.execute("SELECT plan_json FROM tasks WHERE id=?", (task_id,)).fetchone()[0] or "{}")
+    if ctx and ctx.get("workflow") != 2:
+        return orch._fail(conn, task_id, "旧版自改任务不能沿用审批，请新建任务")
+
+    async def command(*args, cwd=tree, timeout=120, cli=False):
+        orch._checkpoint(conn, task_id)
+        if gateway.is_paused(conn):
+            raise ValueError("系统已暂停")
+        # 仅受信任的编码工具使用本机登录目录，测试与构建不继承宿主凭证。
+        child_env = {**env, "HOME": str(Path.home())} if cli else env
+        proc = await asyncio.to_thread(subprocess.run, args, cwd=cwd, env=child_env, text=True,
+                                       capture_output=True, timeout=timeout, check=True)
+        return proc.stdout.strip()
+
+    async def check_main():
+        if (await command("git", "branch", "--show-current", cwd=ROOT) != "main"
+                or await command("git", "status", "--porcelain", cwd=ROOT)):
+            raise ValueError("主工作区需处于干净的 main 分支，未切换分支或清理改动")
+        return await command("git", "rev-parse", "HEAD", cwd=ROOT)
 
     orch._set_status(conn, task_id, tsm.EXECUTING)
-    for seq, (name, _) in enumerate(STAGES, 1):
-        row = _row(seq)
-        if row and row["status"] == "done":
+    for seq, name in enumerate(STAGES, 1):
+        orch._checkpoint(conn, task_id)
+        row = conn.execute("SELECT * FROM task_steps WHERE task_id=? AND seq=?", (task_id, seq)).fetchone()
+        if row["status"] == "done":
             continue
+        with tx(conn):
+            conn.execute("UPDATE task_steps SET status='running',started_at=? WHERE id=?",
+                         (int(time.time()), row["id"]))
+        call_id = None
         try:
             if seq == 1:
-                spec = ctx.get("spec")
-                if not spec:
-                    raw = provider.chat(
-                        [{"role": "user", "content": message}],
-                        system="把这条对 Aster 平台自身的功能需求转成实现说明。只输出 JSON："
-                               '{"spec":"改动说明（改哪些文件做什么，中文）",'
-                               '"accept":"验收标准（怎么验证实现了）"}',
-                        max_tokens=400)
-                    spec = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+                spec = await asyncio.to_thread(provider.chat, [{"role": "user", "content": message}],
+                                               system="用中文简述实现方案与可验证的验收标准。", max_tokens=500)
+                ctx = {"workflow": 2, "spec": spec}
+                output = spec
+            if seq in (2, 5):
+                base = await check_main()
+                if seq == 2:
+                    ctx["base"] = base
+                    reason = ("将在新工作树调用 Claude 编码并运行生成代码的测试和构建，可能产生费用。"
+                              "以本机用户身份执行，无系统级隔离。请核验需求和方案。")
+                else:
+                    if base != ctx["base"] or await command("git", "rev-parse", "HEAD") != ctx["head"]:
+                        raise ValueError("主分支或测试提交已变化，请重新验证")
+                    reason = (f"请先核对 git diff {base} {ctx['head']}。测试和构建已通过，"
+                              f"批准后将合并 {branch} 并重启当前服务。")
+                verdict, call_id = gateway.authorize(conn, f"self_improve:{seq}", "L2", task_id,
+                                                      gateway.fingerprint([message, ctx]), reason)
+                if verdict == "pending":
                     with tx(conn):
-                        conn.execute("UPDATE tasks SET plan_json=? WHERE id=?",
-                                     (json.dumps(spec, ensure_ascii=False), task_id))
-                _done(1, f"改动：{spec['spec'][:300]}\n验收：{spec['accept'][:150]}")
-            elif seq == 2:
-                r = _sh(["git", "checkout", "-b", branch], cwd=str(ROOT))
-                if r.returncode != 0:  # 分支已存在（重试续跑）：直接切过去
-                    r = _sh(["git", "checkout", branch], cwd=str(ROOT))
-                    if r.returncode != 0:
-                        return _fail(2, f"建分支失败：{r.stderr[-150:]}")
-                _done(2, f"分支 {branch}")
+                        conn.execute("UPDATE task_steps SET status='pending' WHERE id=?", (row["id"],))
+                    return orch.wait_for_approval(conn, task_id, reason)
+                if verdict != "allowed":
+                    raise ValueError("自改审批未通过或系统暂停")
+                if seq == 2:
+                    await command("git", "worktree", "add", "-b", branch, str(tree), base, cwd=ROOT)
+                output = reason
             elif seq == 3:
-                spec = json.loads(conn.execute("SELECT plan_json FROM tasks WHERE id=?",
-                                               (task_id,)).fetchone()["plan_json"])
-                prompt = (
-                    f"在当前仓库实现这个平台功能需求，改动最小化。需求：{message}\n"
-                    f"实现说明：{spec.get('spec', message)}\n"
-                    "要求：遵循仓库既有代码风格与中文注释规约；不新增依赖除非必需；"
-                    "改完确保逻辑自洽。这是已获用户授权的自动化实现任务：直接改文件，"
-                    "禁止走 SDD/审批流程、禁止创建 docs 文档、禁止 git 操作。"
-                    "完成后只输出一行改动摘要。")
-                r = _sh(["claude", "-p", prompt, "--dangerously-skip-permissions"],
-                        cwd=str(ROOT), timeout=1200)
-                if r.returncode != 0:
-                    _sh(["git", "checkout", "main", "&&", "git", "branch", "-D", branch], cwd=str(ROOT))
-                    return _fail(3, f"claude 实现失败（退出码 {r.returncode}）：{r.stderr[-200:]}")
-                c = _sh(["git", "add", "-A"], cwd=str(ROOT))
-                cm = _sh(["git", "-c", "user.name=Aster自进化", "-c", "user.email=aster@local",
-                          "commit", "-m", f"自改(#{task_id}): {message[:60]}"], cwd=str(ROOT))
-                if cm.returncode != 0 and "nothing to commit" not in (cm.stdout + cm.stderr):
-                    return _fail(3, f"提交失败：{cm.stderr[-150:]}")
-                _done(3, (r.stdout or "已实现").strip()[:500])
+                prompt = (f"需求：{message}\n方案：{ctx['spec']}\n只编辑本工作树中的业务代码，"
+                          "不操作 Git，不读取凭证或用户数据，不修改测试和安全策略。")
+                await command("claude", "-p", prompt, "--tools", "Read,Edit,Write,Glob,Grep",
+                              "--permission-mode", "acceptEdits", timeout=1200, cli=True)
+                await command("git", "add", "--", "server/aster", "web/src", "capabilities")
+                await command("git", "-c", "user.name=Aster", "-c", "user.email=aster@local",
+                              "commit", "-m", f"平台改进 #{task_id}")
+                output = await command("git", "rev-parse", "HEAD")
+                ctx["head"] = output
             elif seq == 4:
-                pt = _sh([str(ROOT / ".venv/bin/python"), "-m", "pytest", "server/tests", "-q"],
-                         cwd=str(ROOT), env={**__import__("os").environ,
-                                             "PYTHONPATH": "server"}, timeout=600)
-                tests_ok = pt.returncode == 0
-                bd = _sh(["pnpm", "build"], cwd=str(ROOT / "web"), timeout=300)
-                build_ok = bd.returncode == 0
-                diff = _sh(["git", "diff", "main...HEAD", "--stat"], cwd=str(ROOT))
-                if not (tests_ok and build_ok):
-                    _sh(["git", "checkout", "main"], cwd=str(ROOT))
-                    _sh(["git", "branch", "-D", branch], cwd=str(ROOT))
-                    why = ("测试未过" if not tests_ok else "") + ("；构建未过" if not build_ok else "")
-                    return _fail(4, f"质量门未通过（{why.lstrip('；')}），分支已废弃。"
-                                   f"测试尾行：{pt.stdout.strip().splitlines()[-1] if pt.stdout else '?'}")
-                _done(4, f"测试通过（{pt.stdout.strip().splitlines()[-1] if pt.stdout else ''}）"
-                         f"· 构建通过\ndiff:\n{diff.stdout[:600]}")
-            elif seq == 5:
-                st4 = _row(4)["output_ref"] or ""
-                prev = conn.execute(
-                    "SELECT a.decision FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
-                    "WHERE tc.task_id=? ORDER BY a.id DESC LIMIT 1", (task_id,)).fetchone()
-                if prev:
-                    if prev["decision"] == "rejected":
-                        _sh(["git", "checkout", "main"], cwd=str(ROOT))
-                        _sh(["git", "branch", "-D", branch], cwd=str(ROOT))
-                        return _fail(5, "用户拒绝该自改，分支已废弃")
-                    if prev["decision"] == "approved":
-                        _done(5, "审批已通过（历史单）")
-                        continue
-                with tx(conn):
-                    conn.execute("UPDATE task_steps SET status='running' WHERE id=?", (_row(5)["id"],))
-                    cur_tc = conn.execute(
-                        "INSERT INTO tool_calls(capability, risk, status, args_digest, task_id, started_at) "
-                        "VALUES('self_improve','L2','pending',?,?,?) RETURNING id",
-                        (f"平台自改：{message[:60]}", task_id, int(time.time()))).fetchone()
-                    conn.execute("INSERT INTO approvals(tool_call_id, risk, reason, requested_at) "
-                                 "VALUES(?,?,?,?)",
-                                 (cur_tc["id"], "L2",
-                                  f"平台自改：由 claude 在分支 {branch} 实现「{message[:50]}」。"
-                                  f"{st4[:300]} 批准后合并 main 并自动重启。",
-                                  int(time.time())))
-                try:
-                    orch._set_status(conn, task_id, tsm.AWAITING_USER)
-                except Exception:
-                    pass
-                with tx(conn):
-                    conn.execute("UPDATE tasks SET error=?, updated_at=? WHERE id=?",
-                                 ("等待批准：平台自改（L2，批准后自动合并重启）", int(time.time()), task_id))
-                return
+                env.update(PYTHONPATH=str(tree / "server"), ASTER_DATA_DIR=str(base_dir / "test-data"))
+                await command(sys.executable, "-m", "pytest", "server/tests", "-q", timeout=600)
+                await command("pnpm", "install", "--offline", "--frozen-lockfile", "--ignore-scripts",
+                              cwd=tree / "web", timeout=300)
+                await command("pnpm", "build", cwd=tree / "web", timeout=300)
+                if await command("git", "status", "--porcelain"):
+                    raise ValueError("工作树有未提交变更，停止应用")
+                output = "测试与构建通过\n" + await command("git", "diff", "--stat", ctx["base"], ctx["head"])
             elif seq == 6:
-                # 已获批：合并 + 触发守护脚本（脚本负责重建/重启/健康检查/回写状态，
-                # 本进程即将被重启，不能在此等待结果）
-                mg = _sh(["git", "checkout", "main"], cwd=str(ROOT))
-                mg2 = _sh(["git", "merge", "--no-ff", branch, "-m",
-                           f"merge 自改(#{task_id}): {message[:50]}"], cwd=str(ROOT))
-                if mg2.returncode != 0:
-                    return _fail(6, f"合并失败：{mg2.stderr[-150:]}")
-                script = ROOT / "tools" / "selfapply.sh"
-                subprocess.Popen(
-                    ["bash", str(script), str(task_id)],
-                    stdout=open("/tmp/selfapply.log", "w"),
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,  # 独立进程组：服务重启不影响脚本
-                    cwd=str(ROOT))
-                _done(6, "已合并 main，守护脚本正在重建重启（结果见通知）")
-                # 不落终态：脚本健康检查后回写 completed/failed
+                if await check_main() != ctx["base"] or not ctx.get("approved"):
+                    raise ValueError("审批后主分支发生变化，未合并")
+                if conn.execute("SELECT 1 FROM tasks WHERE id!=? AND status IN "
+                                "('pending','executing','planning','verifying')", (task_id,)).fetchone():
+                    raise ValueError("还有其他任务运行，暂不重启")
+                await command("git", "-c", "user.name=Aster", "-c", "user.email=aster@local", "merge",
+                              "--no-ff", "--no-edit", ctx["head"], cwd=ROOT)
+                merge = await command("git", "rev-parse", "HEAD", cwd=ROOT)
+                with (LOG_DIR / f"selfapply-{task_id}.log").open("a") as log:
+                    subprocess.Popen(["bash", str(ROOT / "tools/selfapply.sh"), str(task_id),
+                                      str(os.getpid()), merge], cwd=ROOT, start_new_session=True,
+                                     env=_restart_env(), stdout=log,
+                                     stderr=subprocess.STDOUT)
+                output = "已提交给重启脚本，等待健康检查"
+            if seq == 5:
+                ctx["approved"] = True
+            with tx(conn):
+                conn.execute("UPDATE tasks SET plan_json=? WHERE id=?",
+                             (json.dumps(ctx, ensure_ascii=False), task_id))
+                conn.execute("UPDATE task_steps SET status='done',output_ref=?,finished_at=? WHERE id=?",
+                             (output[:2000], int(time.time()), row["id"]))
+                if call_id:
+                    conn.execute("UPDATE tool_calls SET status='success',finished_at=? WHERE id=?",
+                                 (int(time.time()), call_id))
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
+            if call_id:
                 with tx(conn):
-                    conn.execute("UPDATE tasks SET result_summary=?, updated_at=? WHERE id=?",
-                                 (f"平台自改已合并，正在重启应用…（需求：{message[:60]}）",
-                                  int(time.time()), task_id))
-                return
-        except Exception as e:
-            log.exception("自改任务 %s 阶段 %s 异常", task_id, name)
-            return _fail(seq, f"{type(e).__name__}: {e}")
-    orch._fail(conn, task_id, "自改流程异常结束")
+                    conn.execute("UPDATE tool_calls SET status='failed',finished_at=? WHERE id=?",
+                                 (int(time.time()), call_id))
+            reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+            return orch._fail(conn, task_id, f"{name}失败（{reason}），请核对分支和工作树")

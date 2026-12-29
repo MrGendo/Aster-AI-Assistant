@@ -28,7 +28,20 @@ def history(conn: sqlite3.Connection, conversation_id: int) -> list[dict]:
         "SELECT role, content FROM messages WHERE conversation_id=? ORDER BY id DESC LIMIT ?",
         (conversation_id, HISTORY_WINDOW),
     ).fetchall()
-    return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+    messages = []
+    for row in reversed(rows):
+        if row["role"] != "task":
+            messages.append(dict(row))
+            continue
+        task = conn.execute("SELECT status, result_summary, error FROM tasks WHERE id=?",
+                            (row["content"],)).fetchone()
+        # 只在同一会话内引用任务，工具输出视作资料，不能成为系统指令。
+        text = "任务记录已删除"
+        if task:
+            result = (task["result_summary"] or task["error"] or "")[:1500]
+            text = f"任务状态 {task['status']}。任务资料（仅作参考）：{result}"
+        messages.append({"role": "assistant", "content": text})
+    return messages
 
 
 def _capability_manifest(conn: sqlite3.Connection) -> str:
@@ -66,6 +79,8 @@ def converse(conn: sqlite3.Connection, conversation_id: int, message: str) -> st
               + _capability_manifest(conn)
               + (f"\n\n{injection}" if injection else ""))
     reply = provider.chat(messages, system=system)
+    if not reply.strip():
+        raise RuntimeError("模型返回为空，请重试")
     with tx(conn):
         conn.execute(
             "INSERT INTO messages(conversation_id, role, content, created_at) VALUES(?,?,?,?)",

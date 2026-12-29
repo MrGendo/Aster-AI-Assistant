@@ -3,15 +3,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-import aster.orchestrator.core as core
 from aster.orchestrator.core import _build_payload, classify
 
 WORKER = Path(__file__).resolve().parents[2] / "capabilities" / "deep_research" / "run.py"
-
-
-def setup_module():
-    # 单测不发真实模型请求：规则未命中时的 LLM 兜底分类直接置为不可用
-    core.provider.available = lambda: False
 
 
 def test_deep_research_rule_hits():

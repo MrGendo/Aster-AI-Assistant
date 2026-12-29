@@ -57,6 +57,9 @@ def _set_status(name: str, status: str) -> dict:
         import time
         from ..db import tx
         with tx(conn):
+            current = conn.execute("SELECT status FROM capabilities WHERE name=?", (name,)).fetchone()
+            if current and current["status"] not in ("active", "disabled"):
+                raise HTTPException(409, "候选与归档能力不能通过启停接口接入")
             cur = conn.execute(
                 "UPDATE capabilities SET status=?, updated_at=? WHERE name=?",
                 (status, int(time.time()), name),

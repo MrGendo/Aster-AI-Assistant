@@ -59,7 +59,12 @@ def advance(conn, candidate_id: int, nxt: str) -> bool:
         return False
     lifecycle.transition(row["lifecycle"], nxt)
     table = lifecycle.REQUIRED_ARTIFACT.get(nxt)
-    if table:
+    if table == "candidate_tests":
+        latest = conn.execute("SELECT exit_code FROM candidate_tests WHERE candidate_id=? "
+                              "AND kind='adapter_run' ORDER BY id DESC LIMIT 1", (candidate_id,)).fetchone()
+        if not latest or latest["exit_code"] != 0:
+            raise lifecycle.IllegalLifecycle("最近一次适配器测试未通过")
+    elif table:
         has = conn.execute(
             f"SELECT 1 FROM {table} WHERE candidate_id=? LIMIT 1", (candidate_id,)
         ).fetchone()
@@ -121,7 +126,7 @@ async def evaluate(conn: sqlite3.Connection, candidate_id: int) -> dict:
                            "采集事实": facts}, ensure_ascii=False, indent=1)[:12000]
     if provider.available():
         try:
-            raw = provider.chat([{"role": "user", "content": material}],
+            raw = await asyncio.to_thread(provider.chat, [{"role": "user", "content": material}],
                                 system=REPORT_TEMPLATE, max_tokens=2500)
             report = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
         except (ValueError, Exception) as e:
@@ -142,8 +147,11 @@ async def evaluate(conn: sqlite3.Connection, candidate_id: int) -> dict:
              report.get("recommendation", "hold"),
              report.get("reason", ""), report.get("confidence", 0.5), int(time.time())),
         )
+    current = cand["lifecycle"]
     for nxt in (lifecycle.SCREENED, lifecycle.DEEP_ANALYSIS, lifecycle.COMPARED):
-        advance(conn, candidate_id, nxt)
+        if nxt in lifecycle.TRANSITIONS.get(current, set()):
+            advance(conn, candidate_id, nxt)
+            current = nxt
     return report
 
 

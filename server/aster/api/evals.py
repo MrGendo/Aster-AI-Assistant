@@ -57,7 +57,6 @@ def del_case(cid: int) -> dict:
 @router.post("/eval/run")
 async def run_cases(body: dict, bg: BackgroundTasks) -> dict:
     """执行回归（真实任务通道，费用敏感）。capability 缺省全局 '*'"""
-    from ..orchestrator import core as orch  # noqa: F401（说明：run_eval 内部使用）
     conn = connect()
     try:
         capability = (body.get("capability") or "*").strip()

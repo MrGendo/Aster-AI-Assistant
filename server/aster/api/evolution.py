@@ -1,5 +1,4 @@
 # 进化中心 API：提案/实验/应用/回滚（PRD §14.2）
-import json
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
@@ -55,7 +54,6 @@ def apply_proposal(pid: int, bg: BackgroundTasks, body: dict | None = None) -> d
 
 
 async def _post_apply_regression(pid: int) -> None:
-    import asyncio as _a
     import json as _j
     conn = connect()
     try:

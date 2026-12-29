@@ -21,8 +21,8 @@ _sched: BackgroundScheduler | None = None
 # ---------- 中文时间语义（规则层；LLM 兜底在 api 层） ----------
 _DAILY_RE = re.compile(
     r"每\s*天\s*(?:早上|清晨|上午|下午|晚上|凌晨)?\s*(\d{1,2})\s*[点:：时]\s*(半|(\d{1,2})\s*分?)?")
-_EVERY_MIN_RE = re.compile(r"每\s*(\d+)\s*分钟")
-_EVERY_HOUR_RE = re.compile(r"每\s*(\d+)\s*小时")
+_EVERY_MIN_RE = re.compile(r"每(?:隔)?\s*(\d+)\s*分钟")
+_EVERY_HOUR_RE = re.compile(r"每(?:隔)?\s*(\d+)\s*小时")
 _AFTER_MIN_RE = re.compile(r"(\d+)\s*分钟\s*后")
 _AFTER_HOUR_RE = re.compile(r"(\d+)\s*小时\s*后")
 _DAY_AT_RE = re.compile(r"(今天|明天|后天)?\s*(?:早上|上午|下午|晚上)?\s*(\d{1,2})\s*[点:：时]\s*(半|(\d{1,2})\s*分?)?")
@@ -30,14 +30,24 @@ _ABS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})")
 _PERIODIC_HINT = re.compile(r"每天|每周|每隔|每\s*\d+\s*分钟|每\s*\d+\s*小时|定期")
 
 
-def _minute_tail(m: re.Match) -> int:
+def _minute_tail(m: re.Match, index=2) -> int:
     """解析"半"/"N分"尾巴为分钟数"""
-    if m.group(2) == "半":
+    if m.group(index) == "半":
         return 30
-    return int(m.group(3) or 0) if m.group(3) else 0
+    return int(m.group(index + 1) or 0)
 
 
 def parse_when(text: str) -> dict | None:
+    try:
+        parsed = _parse_when(text)
+        if parsed:
+            build_trigger(parsed)
+        return parsed
+    except (OverflowError, ValueError, OSError):
+        return None
+
+
+def _parse_when(text: str) -> dict | None:
     """中文时间语义 → trigger_json；规则不中返回 None（由调用方决定 LLM 兜底或报错）"""
     now = datetime.now()
     if m := _DAILY_RE.search(text):
@@ -72,7 +82,7 @@ def parse_when(text: str) -> dict | None:
         if re.search(r"下午|晚上", text) and hour < 12:
             hour += 12
         day_offset = {"明天": 1, "后天": 2}.get(m.group(1) or "", 0)
-        dt = (now + timedelta(days=day_offset)).replace(hour=hour, minute=_minute_tail(m),
+        dt = (now + timedelta(days=day_offset)).replace(hour=hour, minute=_minute_tail(m, 3),
                                                         second=0, microsecond=0)
         if dt <= now:  # 今天的时刻已过 → 顺延明天（打过的闹钟不该哑火）
             dt += timedelta(days=1)
@@ -89,8 +99,13 @@ def build_trigger(tj: dict):
     if tj["type"] == "cron":
         return CronTrigger(hour=tj["hour"], minute=tj.get("minute", 0))
     if tj["type"] == "interval":
+        amount = tj.get("minutes", tj.get("hours"))
+        if type(amount) is not int or amount <= 0:
+            raise ValueError("周期必须是正整数")
         return IntervalTrigger(**({"minutes": tj["minutes"]} if "minutes" in tj
                                   else {"hours": tj["hours"]}))
+    if tj["type"] != "date":
+        raise ValueError("未知调度类型")
     return DateTrigger(run_date=datetime.fromtimestamp(tj["run_at"]))
 
 
@@ -154,8 +169,13 @@ def sync_all() -> None:
     finally:
         conn.close()
     for r in rows:
-        tj = json.loads(r["trigger_json"])
-        next_ts = add(r["id"], tj, bool(r["enabled"]))
+        try:
+            tj = json.loads(r["trigger_json"])
+            next_ts = add(r["id"], tj, bool(r["enabled"]))
+        except (ValueError, TypeError, OverflowError, KeyError, OSError):
+            _update_row(r["id"], enabled=0, next_run_at=None)
+            _notify("alarm", f"定时项 #{r['id']} 的时间无效，已暂停，请检查")
+            continue
         if next_ts:
             _update_row(r["id"], next_run_at=next_ts)
 
@@ -187,7 +207,12 @@ def _fire(row_id: int) -> None:
         from .orchestrator import core as orchestrator
         conn = connect()
         try:
-            task_id = orchestrator.create_task(conn, row["goal"])
+            # 将时间前缀留在调度层，避免执行时再次分类成“创建定时任务”。
+            goal = row["goal"]
+            for pattern in (_DAILY_RE, _EVERY_MIN_RE, _EVERY_HOUR_RE):
+                goal = pattern.sub("", goal, count=1)
+            goal = re.sub(r"^(?:帮我|给我|推送|执行|跑一次|定时|请|\s)+", "", goal)
+            task_id = orchestrator.create_task(conn, goal.strip() or row["goal"])
         finally:
             conn.close()
         asyncio.run(orchestrator.execute(task_id))  # 线程里新开事件循环（调度线程独立）
@@ -200,10 +225,13 @@ def _fire(row_id: int) -> None:
     else:
         _notify("alarm", f"⏰ {row['goal']}")
     # 回写运行状态；一次性（date）触发后自动禁用，防止语义上的"复活"
-    next_ts = add(row_id, tj, enabled=tj["type"] != "date")
-    _update_row(row_id, last_run_at=int(time.time()), last_task_id=task_id,
-                enabled=0 if tj["type"] == "date" else 1,
-                next_run_at=next_ts)
+    # 周期任务由 APScheduler 维护下一次时间，禁止执行结束时重新注册或复活已暂停的项。
+    job = _sched.get_job(str(row_id)) if _sched else None
+    next_ts = int(job.next_run_time.timestamp()) if job and job.next_run_time else None
+    fields = {"last_run_at": int(time.time()), "last_task_id": task_id, "next_run_at": next_ts}
+    if tj["type"] == "date":
+        fields["enabled"] = 0
+    _update_row(row_id, **fields)
 
 
 def _task_status(task_id: int) -> tuple[str, str]:
@@ -249,6 +277,15 @@ def create(kind: str, goal: str, when_text: str, use_llm: bool = True) -> tuple[
                         tj = cand
             except Exception:
                 pass  # LLM 兜底失败不阻塞：落到错误引导
+    if tj is not None:
+        try:
+            build_trigger(tj)
+            if tj["type"] == "date" and tj["run_at"] <= time.time():
+                raise ValueError
+            if tj["type"] == "cron" and any(type(tj.get(k, 0)) is not int for k in ("hour", "minute")):
+                raise ValueError
+        except (OverflowError, TypeError, KeyError, ValueError, OSError):
+            tj = None
     if tj is None:
         return None, "没能理解时间，请用：每天 9:30 / 每 30 分钟 / 明天 15 点 / 2026-11-08 09:00"
     conn = connect()

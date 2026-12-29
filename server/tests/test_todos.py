@@ -1,13 +1,8 @@
 # 待办功能测试：语法解析 / 排序 / 对话路由
 from datetime import date, timedelta
 
-import aster.orchestrator.core as core
 from aster.orchestrator.core import classify
 from aster.todos import parse_content, sort_key
-
-
-def setup_module():
-    core.provider.available = lambda: False  # 单测不发真实模型请求
 
 
 def test_parse_priority_and_due():

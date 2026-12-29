@@ -136,6 +136,8 @@ async def run(conn, task_id: int, message: str) -> None:
     """进化任务主体：按阶段推进，已完成（done）的阶段直接跳过——审批通过后
     的重试从断点续跑，不重烧前五阶段的搜索与生成。"""
     from .. import tsm
+    from ..integration import scaffold
+    from ..evaluation import lifecycle, pipeline
     from ..orchestrator import core as orch
     from ..providers import router as provider
 
@@ -158,12 +160,13 @@ async def run(conn, task_id: int, message: str) -> None:
     ctx = json.loads(conn.execute("SELECT plan_json FROM tasks WHERE id=?",
                                   (task_id,)).fetchone()["plan_json"] or "{}")
     need, query = ctx.get("need"), ctx.get("query")
-    cand_id, requirements = ctx.get("cand_id"), ctx.get("requirements") or []
+    cand_id = ctx.get("cand_id")
     chosen = ({"repo_url": ctx["chosen_repo"], "name": str(ctx["chosen_repo"]).split("/")[-1]}
               if ctx.get("chosen_repo") else None)
 
     orch._set_status(conn, task_id, tsm.EXECUTING)
     for seq, (name, _) in enumerate(STAGES, 1):
+        orch._checkpoint(conn, task_id)
         row = _row(seq)
         if row and row["status"] == "done":          # 断点续跑：跳过已完成阶段（产物走 ctx 恢复）
             continue
@@ -171,9 +174,10 @@ async def run(conn, task_id: int, message: str) -> None:
             if seq == 1:
                 gap = {"need": need, "query": query}
                 if not (need and query):
-                    gap = detect_gap(conn, message) or {}
+                    gap = await asyncio.to_thread(detect_gap, conn, message) or {}
                     need, query = gap.get("need", message[:60]), sanitize_query(message, gap.get("query", ""))
-                query = sanitize_query(message, query)
+                query = await asyncio.to_thread(sanitize_query, message, query)
+                ctx.update(need=need, query=query)
                 with tx(conn):
                     conn.execute("UPDATE tasks SET plan_json=? WHERE id=?",
                                  (json.dumps({"need": need, "query": query}, ensure_ascii=False),
@@ -190,7 +194,7 @@ async def run(conn, task_id: int, message: str) -> None:
                     seen_lists.append(f"【{q}】\n" + "\n".join(
                         f"- {c['name']} ★{c['stars']} {c['license']}：{(c['description'] or '')[:50]}"
                         for c in cands) or "（零结果）")
-                    chosen, why = _screen(cands, need)
+                    chosen, why = await asyncio.to_thread(_screen, cands, need)
                     if chosen:
                         ctx["chosen_repo"] = chosen["repo_url"]
                         with tx(conn):
@@ -211,14 +215,13 @@ async def run(conn, task_id: int, message: str) -> None:
                 pages = (res.output.get("pages") if res.ok else None) or []
                 readme = max(((p.get("text") or "") for p in pages), key=len, default="")[:8000]
                 digest = ("README 抓取为空——可行性未知，适配按保守路径生成" if not readme else
-                          provider.chat(
+                          await asyncio.to_thread(provider.chat,
                               [{"role": "user", "content": f"仓库：{chosen['repo_url']}\nREADME：\n{readme[:6000]}"}],
                               system="产出接入理解摘要（doc-first）：①解决什么 ②核心 API/CLI 用法 "
                                      "③依赖与运行要求 ④已知短板/陷阱 ⑤作为命令行工人接入可行性。中文，300 字内。",
                               max_tokens=600))
                 _done(4, digest)
             elif seq == 5:
-                from ..integration import scaffold
                 with tx(conn):
                     cur = conn.execute(
                         "INSERT INTO candidates(repo_url, name, trigger, trigger_ref, metadata_json, "
@@ -229,6 +232,10 @@ async def run(conn, task_id: int, message: str) -> None:
                          str(task_id), json.dumps(chosen, ensure_ascii=False),
                          int(time.time()), int(time.time())))
                     cand_id = cur.fetchone()["id"]
+                if conn.execute("SELECT lifecycle FROM candidates WHERE id=?",
+                                (cand_id,)).fetchone()[0] == lifecycle.DISCOVERED:
+                    await pipeline.evaluate(conn, cand_id)
+                orch._checkpoint(conn, task_id)
                 result = await asyncio.to_thread(scaffold.generate, conn, cand_id)
                 if not result.get("ok"):
                     return _fail(5, f"适配草稿生成失败：{result.get('error', '未知原因')}")
@@ -241,117 +248,55 @@ async def run(conn, task_id: int, message: str) -> None:
                 _done(5, f"候选#{cand_id} 草稿就绪：{result.get('name')}（{result.get('draft_path', '')}）"
                       + (f"，依赖 {','.join(result['requirements'])}" if result.get("requirements") else ""))
             elif seq == 6:
-                # 幂等闸：本任务已有 L2 审批结论则不再重开审批单（否则批准→重试→
-                # 阶段6重跑又建新单，无限审批循环——实测踩坑）
-                prev = conn.execute(
-                    "SELECT a.decision FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
-                    "WHERE tc.task_id=? ORDER BY a.id DESC LIMIT 1", (task_id,)).fetchone()
-                if prev:
-                    if prev["decision"] == "rejected":
-                        return _fail(6, "用户拒绝吸收该开源项目，进化终止")
-                    if prev["decision"] == "approved":
-                        _done(6, "L2 审批已通过（历史单）")
-                        continue
-                # 登记候选能力行（幂等）：scaffold 只落文件不落库，登记原本在
-                # integrate 端点里——自动进化链此前漏了这步（实测：阶段6找不到能力行）
-                mrow = conn.execute("SELECT name FROM candidates WHERE id=?", (cand_id,)).fetchone()
-                meta_path = __import__("pathlib").Path(
-                    __import__("aster.config", fromlist=["DATA_DIR"]).DATA_DIR
-                ) / "drafts" / str(cand_id) / "meta.json"
-                meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
-                cap_name = ctx.get("cap_name") or meta.get("name") or "evolved_cap"
+                result = await asyncio.to_thread(scaffold.run_isolated_test, conn, cand_id, task_id)
+                orch._checkpoint(conn, task_id)
+                if result.get("pending"):
+                    return orch.wait_for_approval(conn, task_id, "请审阅草稿并决定是否测试接入")
+                if not result.get("ok"):
+                    return _fail(6, result["error"])
+                ctx["tested_digest"] = result["digest"]
                 with tx(conn):
-                    conn.execute(
-                        "INSERT OR IGNORE INTO capabilities(name, kind, descriptor_json, status, "
-                        "source, version, risk_level, entry, created_at, updated_at) "
-                        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-                        (cap_name, "tool",
-                         json.dumps({"name": meta.get("title", cap_name),
-                                     "purpose": meta.get("purpose", ""),
-                                     "input": '{"input": "自然语言需求原文"}',
-                                     "output": "worker stdout JSON",
-                                     "cost": "本地执行", "limits": "自动进化生成，经 L2 审批",
-                                     "origin": (mrow["name"] if mrow else ""),
-                                     "requirements": requirements}, ensure_ascii=False),
-                         "candidate", f"github:{mrow['name'] if mrow else 'autoevolve'}",
-                         "0.1.0", "L1", f"_drafts/{cand_id}/adapter.py", int(time.time()),
-                         int(time.time())))
-                cap = conn.execute(
-                    "SELECT id, name FROM capabilities WHERE name=?", (cap_name,)).fetchone()
-                if not cap:
-                    return _fail(6, "候选能力登记失败")
-                with tx(conn):
-                    conn.execute("UPDATE task_steps SET status='running' WHERE id=?", (_row(6)["id"],))
-                    cur_tc = conn.execute(
-                        "INSERT INTO tool_calls(capability, risk, status, args_digest, task_id, started_at) "
-                        "VALUES('autoevolve','L2','pending',?,?,?) RETURNING id",
-                        (f"吸收 {chosen['repo_url']} 为新能力 {cap['name']}", task_id, int(time.time()))
-                    ).fetchone()
-                    conn.execute("INSERT INTO approvals(tool_call_id, risk, reason, requested_at) "
-                                 "VALUES(?,?,?,?)",
-                                 (cur_tc["id"], "L2",
-                                  f"自动进化：吸收 {chosen['repo_url']} 为新能力「{cap['name']}」"
-                                  f"以完成「{message[:40]}」。"
-                                  + (f"需安装依赖：{','.join(requirements)}。" if requirements else "")
-                                  + "批准后接入并重放原请求。",
-                                  int(time.time())))
-                try:
-                    orch._set_status(conn, task_id, tsm.AWAITING_USER)
-                except Exception:
-                    pass  # 已在 awaiting（并发重试踩过状态）——迁移失败不掩蔽审批单
-                with tx(conn):
-                    conn.execute("UPDATE tasks SET error=?, updated_at=? WHERE id=?",
-                                 ("等待批准：吸收开源项目为新能力（L2，批准后自动续跑）",
-                                  int(time.time()), task_id))
-                return  # 暂停；批准→重试→本函数自断点续跑
+                    conn.execute("UPDATE tasks SET plan_json=? WHERE id=?",
+                                 (json.dumps(ctx, ensure_ascii=False), task_id))
+                _done(6, "L2 审批和样例测试通过")
             elif seq == 7:
-                # 已获批（重试进来才到这）：先装依赖（审批理由已列明，L2 人批背书）再转正
-                if requirements:
-                    import subprocess as _sp
-                    import sys as _sys
-                    py = _sys.executable
-                    proc = _sp.run([py, "-m", "pip", "install", "-q", *requirements],
-                                   capture_output=True, text=True, timeout=300)
-                    if proc.returncode != 0:
-                        return _fail(7, f"依赖安装失败：{proc.stderr[-200:]}")
-                cap = conn.execute(
-                    "SELECT name, entry FROM capabilities WHERE entry LIKE ? ORDER BY id DESC LIMIT 1",
-                    (f"_drafts/{cand_id}/%",)).fetchone()
-                if not cap:
-                    return _fail(7, "候选能力行丢失")
-                with tx(conn):
-                    conn.execute("UPDATE capabilities SET status='active', updated_at=? WHERE entry=?",
-                                 (int(time.time()), cap["entry"]))
-                    conn.execute("UPDATE candidates SET lifecycle='integration_verified', updated_at=? "
-                                 "WHERE id=?", (int(time.time()), cand_id))
-                _done(7, f"能力「{cap['name']}」已接入（active）")
+                if not ctx.get("tested_digest"):
+                    return _fail(7, "旧版流程缺少草稿测试凭据，请重新发起")
+                current = conn.execute("SELECT lifecycle FROM candidates WHERE id=?", (cand_id,)).fetchone()[0]
+                for nxt in (lifecycle.ISOLATED_TEST, lifecycle.INTEGRATION_EVAL, lifecycle.PENDING_APPROVAL):
+                    if nxt in lifecycle.TRANSITIONS.get(current, set()):
+                        pipeline.advance(conn, cand_id, nxt)
+                        current = nxt
+                name = scaffold.activate(conn, cand_id, ctx["tested_digest"])
+                _done(7, f"能力「{name}」已接入")
             elif seq == 8:
-                # 真重放：新能力直接吃原始请求（适配器统一约定 input 键）
                 from ..runtime import registry, runner
-                cap = conn.execute(
-                    "SELECT name FROM capabilities WHERE entry LIKE ? LIMIT 1",
-                    (f"_drafts/{cand_id}/%",)).fetchone()
-                cap_row = registry.get_active(conn, cap["name"])
+                cap_row = registry.get_active(conn, ctx.get("cap_name"))
+                if not cap_row or not cap_row["entry"].startswith(f"_drafts/{cand_id}/"):
+                    return _fail(8, "能力未启用或来源不匹配")
                 res = await asyncio.to_thread(
                     runner.run_capability, cap_row, task_id, _row(8)["id"],
                     {"input": message, "text": message}, timeout_s=300)
+                if res.pending_approval:
+                    return orch.wait_for_approval(conn, task_id, res.error)
                 if res.ok:
                     out = res.output if isinstance(res.output, str) else json.dumps(res.output, ensure_ascii=False)
-                    report = {"type": "autoevolve", "new_capability": cap["name"],
+                    report = {"type": "autoevolve", "new_capability": cap_row["name"],
                               "absorbed": chosen["repo_url"], "stages": len(STAGES)}
                     with tx(conn):
                         conn.execute("UPDATE tasks SET quality_json=? WHERE id=?",
                                      (json.dumps(report, ensure_ascii=False), task_id))
                     _done(8, str(out)[:1500])
                     orch._set_status(conn, task_id, tsm.VERIFYING)  # TSM：须经 verifying 再 completed
-                    orch._finish(conn, task_id,
+                    orch._finish(conn, task_id, ref=res.output_path,
                                  summary=f"自动进化完成：吸收「{chosen['repo_url']}」为新能力"
-                                         f"「{cap['name']}」，原请求执行结果：\n{str(out)[:800]}")
+                                         f"「{cap_row['name']}」，原请求执行结果：\n{str(out)[:800]}")
                 else:
                     _fail(8, f"新能力执行原请求失败：{res.error}——能力已接入，可检查输入格式后重试")
                 return
         except Exception as e:
-            log.exception("进化任务 %s 阶段 %s 异常", task_id, name)
-            return _fail(seq, f"{type(e).__name__}: {e}")
+            orch._checkpoint(conn, task_id)
+            log.error("进化任务 %s 阶段 %s 失败 %s", task_id, name, type(e).__name__)
+            return _fail(seq, str(e) if isinstance(e, ValueError) else type(e).__name__)
     # 循环走完仍未 return（理论不到这）：诚实兜底
     orch._fail(conn, task_id, "进化流程异常结束")

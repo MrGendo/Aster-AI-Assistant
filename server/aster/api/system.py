@@ -1,4 +1,6 @@
 # 系统 API：状态/暂停恢复/审批/审计
+import os
+
 from fastapi import APIRouter, HTTPException
 
 from ..db import connect
@@ -16,25 +18,17 @@ def status() -> dict:
         enabled = conn.execute(
             "SELECT COUNT(*) FROM capabilities WHERE status='active'"
         ).fetchone()[0]
+        model = provider.public_config()
         return {
             "paused": gateway.is_paused(conn),
-            "provider_ready": provider.available(),
-            "provider": _safe_provider_info(conn),
+            "provider_ready": model["has_key"],
+            "provider": model,
+            "self_improve_enabled": os.getenv("ASTER_ENABLE_SELF_IMPROVE") == "1",
+            "auto_install_enabled": os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
             "enabledCapabilities": enabled,
-            "db": str(__import__("aster.config", fromlist=["DB_PATH"]).DB_PATH),
         }
     finally:
         conn.close()
-
-
-def _safe_provider_info(conn) -> dict:
-    """只暴露非敏感信息：是否有密钥、端点域名、模型名"""
-    from ..providers.router import provider_config
-    cfg = provider_config()
-    key = cfg["api_key"]
-    base = cfg["base_url"] or "官方默认"
-    return {"has_key": bool(key), "key_tail": key[-4:] if key else "", "base_url": base,
-            "model": cfg["model"]}
 
 
 @router.post("/system/pause")
@@ -62,6 +56,7 @@ def resume() -> dict:
 def approvals(status: str = "pending") -> list[dict]:
     conn = connect()
     try:
+        gateway.expire_stale(conn)
         if status == "pending":
             rows = conn.execute(
                 "SELECT a.id, a.risk, a.reason, a.requested_at, tc.capability, tc.task_id "
@@ -86,6 +81,8 @@ def decide_approval(aid: int, body: dict) -> dict:
     conn = connect()
     try:
         if not gateway.decide(conn, aid, decision):
+            if conn.execute("SELECT 1 FROM approvals WHERE id=?", (aid,)).fetchone():
+                raise HTTPException(409, "审批单已过期或已处理，请刷新任务")
             raise HTTPException(404, "审批单不存在")
         return {"ok": True}
     finally:

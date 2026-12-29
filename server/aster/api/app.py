@@ -1,44 +1,79 @@
 # FastAPI 应用：REST + SSE（任务进度轮询推送）
+import fcntl
+from contextlib import asynccontextmanager, closing
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .. import scheduler
+from ..config import DATA_DIR
 from ..db import connect, migrate
 from ..gateway import core as gateway
-from ..providers import router as provider
 from ..runtime import registry
+from ..orchestrator import core
+from ..watch import loop as watch_loop
 from . import caps, chat, discovery, evals, evolution, memories, schedules, system, tasks, todos
 
 
-def create_app() -> "FastAPI":
-    from fastapi import FastAPI
-    from fastapi.middleware.cors import CORSMiddleware
+@asynccontextmanager
+async def lifespan(app):
+    # 服务恢复只能由该目录的唯一实例执行，否则第二个进程会把仍在运行的任务置为失败。
+    with (DATA_DIR / "service.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("此数据目录已有 Aster 实例，请使用不同的 ASTER_DATA_DIR") from None
+        async with _services():
+            yield
 
-    app = FastAPI(title="Aster Platform", version="0.1.0")
-    # 本地 Web 前端跨源
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-        allow_methods=["*"], allow_headers=["*"],
-    )
 
-    @app.on_event("startup")
-    def _startup() -> None:
-        conn = connect()
+@asynccontextmanager
+async def _services():
+    with closing(connect()) as conn:
         migrate(conn)
         registry.ensure_builtin(conn)
         gateway.expire_stale(conn)
-        provider.bootstrap_from_claude_cli(conn)  # 首次启动复用 claude CLI 的 GLM 配置
-        # Stage 4：固定回放集种子（须在 migrate 之后）
+        core.recover_interrupted(conn)
         with conn:
             for name, goal, ctrl in [
                 ("仓库分析", "分析 https://github.com/asg017/sqlite-vec 的基本情况", 0),
                 ("热点日报", "把这几条热点整理成日报：A 发布新模型；B 发布新模型引起讨论；C 通过新法案", 0),
                 ("对照-文本统计", "统计这段文本的字数：受控进化对照任务", 1),
             ]:
-                conn.execute("INSERT OR IGNORE INTO replay_set(name, task_goal, is_control) "
-                             "VALUES(?,?,?)", (name, goal, ctrl))
-        conn.close()
-        from ..watch import loop as watch_loop
-        watch_loop.start()  # Stage 2：watchlist 后台巡检
-        from .. import scheduler as job_sched
-        job_sched.start()  # 定时推送/闹钟：启动时从 schedules 表全量重注册
+                cur = conn.execute("INSERT OR IGNORE INTO replay_set(name, task_goal, is_control) "
+                                   "VALUES(?,?,?)", (name, goal, ctrl))
+                # 0009 先于种子执行，新安装需要在第一次登记回放项时同步生成用例。
+                if cur.rowcount:
+                    conn.execute("INSERT INTO eval_cases(capability,name,goal,expect,source,created_at) "
+                                 "VALUES('*',?,?,?,'replay_seed',strftime('%s','now'))",
+                                 (name, goal, "输出切题且包含具体事实或结果"))
+    stop_watch = watch_loop.start()
+    try:
+        scheduler.start()
+        yield
+    finally:
+        scheduler.stop()
+        stop_watch.set()
+
+
+def create_app() -> FastAPI:
+    app = FastAPI(title="Aster Platform", version="0.2.0", lifespan=lifespan)
+
+    @app.middleware("http")
+    async def local_only(request: Request, call_next):
+        # 仅同源浏览器和本地 CLI。CORS 单独使用不能阻止跨站写入。
+        origin = request.headers.get("origin")
+        if origin and origin != f"{request.url.scheme}://{request.headers['host']}":
+            return JSONResponse({"detail": "请从 Aster 本地页面访问"}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = "img-src 'self' data:; frame-ancestors 'none'"
+        return response
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
     app.include_router(tasks.router, prefix="/api")
     app.include_router(caps.router, prefix="/api")

@@ -1,5 +1,6 @@
 # 单一入口：消息先进分类——任务型建任务（走原执行链），对话型挂会话线程
 import json
+import os
 import re
 import time
 
@@ -55,7 +56,7 @@ def _todo_list() -> str:
     for i, r in enumerate(rows[:5], 1):
         mark = ""
         if r["due"]:
-            mark = " ⚠️逾期" if r["due"] < today else (f" · 今天到期" if r["due"] == today else "")
+            mark = " ⚠️逾期" if r["due"] < today else (" · 今天到期" if r["due"] == today else "")
         pri = f"[{r['priority']}]" if r["priority"] else ""
         lines.append(f"{i}. {pri}{r['content']}{mark}")
     more = f"（还有 {len(rows) - 5} 条）" if len(rows) > 5 else ""
@@ -63,9 +64,11 @@ def _todo_list() -> str:
 
 
 @router.post("/chat")
-async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
-    message = (body.get("message") or "").strip()
+def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
+    message = body["message"].strip() if isinstance(body.get("message"), str) else ""
     conversation_id = body.get("conversation_id")
+    if conversation_id is not None and (type(conversation_id) is not int or not 0 < conversation_id < 2**63):
+        return {"type": "error", "error": "会话编号无效"}
     if not message or len(message) > 4000:
         return {"type": "error", "error": "消息为空或过长"}
 
@@ -93,86 +96,29 @@ async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
                if row["next_run_at"] else "")
         label = "闹钟已设" if kind == "alarm" else "定时任务已建"
         return {"type": "todo", "reply": f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）"}
-    # 缺口分支（自动进化）：必须在通用任务分支之前——否则 gap 标签会被当成
-    # 普通任务意图建了无执行器的任务（实测踩坑：intent=gap 的任务空转失败）
-    if intent == "gap":
-        if not provider.available():
-            return {"type": "error",
-                    "error": "自动进化需要模型，当前未配置"}
-        conn = connect()
-        try:
-            from ..evolution import autoevolve
-            gap = autoevolve.detect_gap(conn, message) or {"need": message[:60], "query": ""}
-            gap["query"] = autoevolve.sanitize_query(message, gap.get("query", ""))
-            from ..orchestrator import core as _orch
-            task_id = _orch.create_task_with_intent(conn, message, "evolve")
-            with tx(conn):
-                conn.execute("UPDATE tasks SET plan_json=? WHERE id=?",
-                             (json.dumps(gap, ensure_ascii=False), task_id))
-                if conversation_id and conn.execute(
-                        "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
-                    now2 = int(time.time())
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)", (conversation_id, "user", message, now2))
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)",
-                                 (conversation_id, "assistant",
-                                  f"检测到能力缺口：{gap['need']}。已启动自动进化任务 #{task_id}——"
-                                  f"将去 GitHub 搜索（仅吸收 5000★ 以上项目），进度见任务卡", now2))
-        finally:
-            conn.close()
-        bg.add_task(_run, task_id)
-        return {"type": "task", "id": task_id, "conversation_id": conversation_id}
-
-    # 平台自身功能需求（第四档——自改闭环）：claude 在隔离分支实现 → 测试门 →
-    # L2 人批 diff → 合并重启。仍同步落一条待办留痕（可追溯）。
-    if intent == "platform":
-        import time as _pt
-        conn = connect()
-        try:
-            with tx(conn):
-                conn.execute(
-                    "INSERT INTO todos(content, priority, source, created_at) VALUES(?,?,?,?)",
-                    (f"[平台需求] {message[:180]}", "B", "agent", int(_pt.time())))
-            from ..orchestrator import core as _orch
-            task_id = _orch.create_task_with_intent(conn, message, "self_improve")
-            if conversation_id and conn.execute(
-                    "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
-                now2 = int(time.time())
-                with tx(conn):
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)", (conversation_id, "user", message, now2))
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)",
-                                 (conversation_id, "assistant",
-                                  f"平台自改任务 #{task_id} 已启动：将在隔离分支实现该需求，"
-                                  f"过测试与人工审批后自动应用并重启。进度见任务卡", now2))
-        finally:
-            conn.close()
-        bg.add_task(_run, task_id)
-        return {"type": "task", "id": task_id, "conversation_id": conversation_id}
-
     if intent != "chat":
+        if intent == "platform" and os.getenv("ASTER_ENABLE_SELF_IMPROVE") != "1":
+            return {"type": "error", "error": "平台自改默认关闭，未修改代码。请先查看自改的运行条件"}
+        intent = {"platform": "self_improve", "gap": "evolve"}.get(intent, intent)
         conn = connect()
         try:
-            task_id = orchestrator.create_task(conn, message)
-            # 会话留痕：存在活动会话时任务型输入也进历史（恢复会话可见完整过程，
-            # 此前任务卡只在当次对话流里、刷新即失——技术债修复）
-            if conversation_id and conn.execute(
-                    "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
-                now = int(time.time())
-                with tx(conn):
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, "
-                                 "created_at) VALUES(?,?,?,?)",
-                                 (conversation_id, "user", message, now))
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, "
-                                 "created_at) VALUES(?,?,?,?)",
-                                 (conversation_id, "assistant",
-                                  f"已创建任务 #{task_id}，执行进度见对话流，详情在任务中心", now))
+            # 复用首次分类结果，避免二次调用模型造成路由漂移和重复计费。
+            cid = chat_svc.get_or_create(conn, conversation_id)
+            task_id = orchestrator.create_task_with_intent(conn, message, intent)
+            now = int(time.time())
+            with tx(conn):
+                conn.execute("UPDATE conversations SET title=? WHERE id=? AND title='对话'",
+                             (message[:24], cid))
+                conn.executemany("INSERT INTO messages(conversation_id,role,content,created_at) "
+                                 "VALUES(?,?,?,?)",
+                                 [(cid, "user", message, now), (cid, "task", str(task_id), now)])
+                if intent == "self_improve":
+                    conn.execute("INSERT INTO todos(content,priority,source,created_at) "
+                                 "VALUES(?,'B','agent',?)", (f"[平台需求] {message[:180]}", now))
         finally:
             conn.close()
         bg.add_task(_run, task_id)
-        return {"type": "task", "id": task_id, "conversation_id": conversation_id}
+        return {"type": "task", "id": task_id, "conversation_id": cid}
 
     if not provider.available():
         return {"type": "error",
@@ -181,7 +127,10 @@ async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
     conn = connect()
     try:
         cid = chat_svc.get_or_create(conn, conversation_id)
-        reply = chat_svc.converse(conn, cid, message)
+        try:
+            reply = chat_svc.converse(conn, cid, message)
+        except RuntimeError as exc:
+            return {"type": "error", "error": str(exc), "conversation_id": cid}
         return {"type": "chat", "conversation_id": cid, "reply": reply}
     finally:
         conn.close()

@@ -26,6 +26,7 @@ def main() -> int:
     import yaml
     cfg_dict = {
         "description": "aster replay grading",
+        "defaultTest": {"options": {"provider": "anthropic:messages:" + os.environ["ASTER_MODEL"]}},
         "prompts": ["{{output}}"],
         "providers": [{"id": "echo"}],
         "tests": [
@@ -45,23 +46,15 @@ def main() -> int:
         cfg = f.name
     out_path = cfg.replace(".yaml", ".result.json")
 
-    env = json.loads((Path.home() / ".claude/settings.json").read_text()).get("env", {})
     proc = subprocess.run(
         [str(PF_BIN), "eval", "-c", cfg, "-o", out_path],
         capture_output=True, text=True, timeout=600,
-        env={**os.environ,
-             "ANTHROPIC_BASE_URL": env.get("ANTHROPIC_BASE_URL",
-                                           "https://open.bigmodel.cn/api/anthropic"),
-             "ANTHROPIC_API_KEY": env["ANTHROPIC_AUTH_TOKEN"],
-             # 评分调用 GLM 需直连；本地无代理需求时也旁路以防万一
-             "NO_PROXY": "localhost,127.0.0.1,open.bigmodel.cn"},
     )
     os.unlink(cfg)
     # 注意：promptfoo 退出码带测试结果语义（有断言失败即非0），
     # 不能当执行失败——只要结果文件产出就算成功，评分细节以文件为准
     if not Path(out_path).exists():
-        print(json.dumps({"error": f"promptfoo 未产出结果: "
-                                   f"{(proc.stderr or proc.stdout)[-300:]}"},
+        print(json.dumps({"error": f"promptfoo 未产出结果（退出码 {proc.returncode}）"},
                          ensure_ascii=False))
         return 2
 

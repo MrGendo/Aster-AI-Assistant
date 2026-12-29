@@ -57,7 +57,7 @@ const qj = computed(() => {
     <!-- 步骤时间线（图之下的明细列表） -->
     <div v-for="s in task.steps || []" :key="s.id" class="step trace-step"
          :class="{ running: s.status === 'running' }" @click="toggleStep(s.id)">
-      {{ s.status === 'done' ? '✓' : s.status === 'running' ? '▸' : s.status === 'failed' ? '✗' : s.status === 'skipped' ? '−跳过' : '·' }}
+      {{ s.status === 'done' ? '✓' : s.status === 'running' ? '▸' : s.status === 'cancelled' ? '已取消' : s.status === 'failed' ? '✗' : s.status === 'skipped' ? '−跳过' : '·' }}
       步骤 {{ s.seq }}：{{ s.step_desc }}
       <span class="hint">（点击查看输入输出）</span>
       <span v-if="s.error" class="err">{{ s.error }}</span>
@@ -109,7 +109,7 @@ const qj = computed(() => {
           <button @click="emit('reject', a.id)">拒绝</button>
         </span>
       </div>
-      <p v-if="!approvalsFor(task.id).length" class="hint">没有待审批项——若此前已拒绝，可修改输入后重试。</p>
+      <p v-if="!approvalsFor(task.id).length" class="hint">已无待审批项，可刷新状态或点重试继续。</p>
     </div>
 
     <!-- 回答：专属面板；热点类渲染事件卡榜单 -->
@@ -119,7 +119,7 @@ const qj = computed(() => {
         <div v-for="(it, i) in task.result_detail.top_items" :key="i" class="hotcard">
           <span class="rank" :class="'r' + (i + 1)">{{ i + 1 }}</span>
           <div class="hotbody">
-            <a v-if="it.url" :href="it.url" target="_blank" class="hottitle">{{ it.title_cn || it.title }}</a>
+            <a v-if="/^https?:[/][/]/i.test(it.url)" :href="it.url" target="_blank" rel="noopener noreferrer" class="hottitle">{{ it.title_cn || it.title }}</a>
             <span v-else class="hottitle">{{ it.title_cn || it.title }}</span>
             <div v-if="it.title_cn && it.title_cn !== it.title" class="hotorig">{{ it.title }}</div>
             <div v-if="it.summary_cn" class="hotsum">{{ it.summary_cn }}</div>
@@ -135,7 +135,7 @@ const qj = computed(() => {
       <div v-else-if="task.result_summary && looksMd(task.result_summary)"
            class="md result" v-html="mdHtml(task.result_summary)"></div>
       <pre v-else-if="task.result_summary" class="result">{{ task.result_summary }}</pre>
-      <pre v-else-if="task.error" class="result err">{{ task.error }}</pre>
+      <pre v-if="task.error" class="result err">{{ task.error }}</pre>
       <!-- 产物下载：报告/结果文件（路径由服务端从库取，客户端不传路径） -->
       <div v-if="task.result_ref" class="row" style="padding:8px 12px">
         <a :href="`/api/tasks/${task.id}/file`" download>

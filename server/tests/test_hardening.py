@@ -10,7 +10,6 @@ _orig_get_active = planner_mod.registry.get_active
 
 
 def setup_module():
-    core.provider.available = lambda: False
     planner_mod.registry.get_active = (
         lambda conn, name: None if "bad" in name else type("Cap", (), {})())
 
@@ -70,10 +69,10 @@ def test_classifier_full_labels(monkeypatch):
     assert classify("随便一句话") == "chat"  # 集合外回落 chat
 
 
-def test_distill_skips_chat_intent():
+def test_distill_skips_chat_intent(monkeypatch):
     """chat 任务不蒸馏（守门在 provider 调用之前）"""
     called = []
-    core.provider.chat_with_usage = lambda *a, **k: called.append(1) or ("x", 0)
+    monkeypatch.setattr(core.provider, "chat_with_usage", lambda *a, **k: called.append(1) or ("x", 0))
     conn = connect()
     migrate(conn)
     cur = conn.execute(

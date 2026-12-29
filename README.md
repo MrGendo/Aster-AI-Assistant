@@ -1,123 +1,85 @@
-# Aster · 自进化多能力 Agent 平台
+# Aster · 本地多能力 Agent
 
-> 一句话：**主板调度、工人干活、门禁管风险、评估闭环负责进化**——所有结论可回溯到审计与证据的本地 Agent 平台。
+Aster 把自然语言请求转成可查看、可审批、可取消的任务。它可以在没有模型密钥的情况下统计文本、整理给定素材、设置提醒、分析和比较公开 GitHub 仓库。配置 Anthropic 兼容模型后，可以对话、生成计划、加工结果和独立评审。
 
-Aster 是一个跑在本地的自进化智能体平台：FastAPI 主板统一负责意图路由、多能力编排与安全治理，子进程工人承载各项能力；通过"发现 → 评估 → 文档关卡 → 审批 → 隔离测试 → 接入 → 巡检"的进化闭环持续吸收开源项目为平台新能力。
+适用于 macOS 或 Linux 上的单用户本地服务。FastAPI 只监听回环地址，SQLite 保存任务与检查点，Vue 提供对话、计划图、任务、审批、候选评估和回放界面。**请勿将端口暴露到公网或共享网络**。本地服务没有多用户身份认证，子进程与工作树也没有操作系统级隔离。
 
-## 架构
+## 在干净环境启动
 
-```
-┌─ 前端 SPA（Vue3，8 个视图）────────────────────────────┐
-│ 对话首页 │ 待办 │ 定时 │ 任务中心 │ 能力中心             │
-│ 发现与评估 │ 成长与进化 │ 设置      + 侧栏通知           │
-└───────────────────┬───────────────────────────────────┘
-                    │ 单一入口 POST /api/chat（自然语言）
-                    ▼
-┌─ 主板 orchestrator ──────────────────────────────────┐
-│ 意图分类（规则优先 → LLM 全标签兜底）                    │
-│   ├ 待办 / 闹钟 / 定时任务（轻量直执）                   │
-│   ├ 任务型 → 单能力模板 或 LLM 多步规划（DAG 数据流）     │
-│   │    分层并行 + fallback 接管 + on_fail 策略          │
-│   │    + 失败重规划 + run_if 条件步骤                    │
-│   └ 对话型 → 多轮会话线程（上下文窗口 + 语义记忆注入）     │
-└───────────────────┬───────────────────────────────────┘
-                    ▼
-┌─ 治理与质量 ──────────────────────────────────────────┐
-│ 三级门禁：L0 自动 / L1 审批 / L2 永不自动（硬编码）       │
-│ 质量门：llm_verify 步骤评审 + 交付终检（未过如实降级）    │
-│ 成本护栏：token/美元双预算熔断（可调）                    │
-│ 全链路审计：tool_calls 落库，任务结论蒸馏入语义记忆       │
-└───────────────────┬───────────────────────────────────┘
-                    ▼
-        子进程工人（JSON stdin→stdout，独立 venv 隔离）
-```
-
-## 内置能力（11 个）
-
-| 能力 | 说明 | 来源 |
-|---|---|---|
-| repo_analysis | GitHub 仓库定位/结构/许可/活跃度/风险分析（证据分级） | 自研 |
-| repo_quality | OpenSSF Scorecard 健康度评分 | 自研 |
-| web_fetch | 网页抓取（SSRF 内网拦截 + 逐跳重定向校验） | 自研 |
-| browser_browse | JS 动态页面读取与交互（browser-use） | 吸收 |
-| news_fetch / hot_news_digest | HN 抓取 → 聚合去重 → 中文热点日报 | 自研 + AIHOT 策展内核 |
-| deep_research | 自主联网调研，产出带引用来源的中文报告（gpt-researcher） | 吸收 |
-| mem0_memory | 语义记忆读写（本地 bge 嵌入 + chroma） | 吸收 |
-| llm_task / llm_verify | 通用文本加工 / 独立评审伪能力 | 自研 |
-| replay_grade | 回放质量评分（promptfoo llm-rubric） | 吸收 |
-
-外部能力吸收遵循**文档关卡**：先完整读透官方文档、产出理解摘要与陷阱清单，再动手集成——所有返工教训沉淀入库。
-
-## 快速开始
+需要 Git、Python 3.12 或 3.14、Node.js 24 和 pnpm 11。以下命令在仓库根目录运行。首次体验建议使用新目录，保留已有数据和旧服务。
 
 ```bash
-# 1. 依赖（Python 3.10+）
 python3 -m venv .venv
-.venv/bin/pip install -r server/requirements.txt
-
-# 2. deep_research 用独立 venv（gpt-researcher 依赖阵营与 browser-use 互斥，架构级隔离）
-.venv/bin/python -m venv .venvs/deep_research
-.venvs/deep_research/bin/pip install gpt-researcher ddgs langchain-mcp-adapters langchain-anthropic langchain-huggingface sentence-transformers
-
-# 3. 模型配置：GLM 走 anthropic 兼容路由，复用本机 ~/.claude/settings.json 的
-#    ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN（无则自行设置环境变量）
-
-# 4. 前端构建
-cd web && pnpm install && pnpm build && cd ..
-
-# 5. 启动（SQLite 迁移自动执行，当前 0008）
-.venv/bin/python server/run.py
-# 打开 http://127.0.0.1:8317
+.venv/bin/python -m pip install -r server/requirements.txt
+(cd web && pnpm install --frozen-lockfile --ignore-scripts && pnpm build)
+ASTER_MODEL_DISABLED=1 ASTER_DATA_DIR="$PWD/data/demo" .venv/bin/python server/run.py
 ```
 
-试试这些输入（对话首页一条流全搞定）：
+打开 [Aster 首页](http://127.0.0.1:8317)。如果端口已被占用，可在启动命令前加 `ASTER_PORT=8318` 并访问对应端口。前端开发时可在另一个终端运行 `cd web && pnpm dev`，Vite 会把同源的 `/api` 请求转发给 8317 端口。
 
-```
-分析 https://github.com/asg017/sqlite-vec
-深度调研：MCP 生态 2026 现状
-帮我加个待办：明天整理周报 (A)
-提醒我 30 分钟后休息
-每天早上 9 点给我热点日报
-规划执行：分析 xxx 仓库，然后总结项目定位
-```
+| 在首页发送 | 应该看到 |
+| --- | --- |
+| 统计这段文本的字数：云朵 | 2 个字符，任务详情可展开步骤输入输出并下载 JSON |
+| 热点日报：星图发布；天文台开放；星图发布 | 3 条输入去重为 2 条，无模型时保留榜单并标记部分完成 |
+| 比较 https://github.com/pallets/flask 和 https://github.com/fastapi/fastapi | 联网浅克隆、并行分析、对比报告和仓库来源，未运行仓库代码 |
+| 提醒我 30 分钟后休息 | 定时列表显示下一次触发时间，服务持续运行时到点通知 |
+| 规划执行：统计「天空」的字数，写一句结论并复核 | 未配置模型时明确说明原因，配置后可查看模型生成的步骤和评审 |
 
-## 测试
+禁用模型不会禁用网络。仓库、网页、热点抓取及关注列表巡检仍会访问外部服务。想完全在本地体验，可选文本统计或给定素材去重。
+
+## 模型和可选能力
+
+关闭演示服务后，在启动环境安全注入 `ANTHROPIC_API_KEY` 或 `ANTHROPIC_AUTH_TOKEN`，按供应商设置 `ASTER_MODEL` 和可选的 `ANTHROPIC_BASE_URL`，去掉 `ASTER_MODEL_DISABLED=1` 再启动。自定义端点和密钥应来自同一来源。模型调用可能发送任务内容、会话上下文和已启用的记忆，并产生费用。不要把凭证写进仓库。
+
+- 现有 Keychain 配置可以继续使用。只有显式设置 `ASTER_USE_CLAUDE_SETTINGS=1` 时才尝试读取 Claude CLI 配置。服务不再自动导入凭证。设置页仅显示配置状态、主机名和模型名。
+- 主环境提供 12 个内置能力描述。启用表示允许调度，第三方运行依赖与模型连通性仍需单独确认。独立解释器默认从 `.venvs/<能力名>/bin/python` 查找，也可用 `ASTER_WORKER_PYTHON_<大写能力名>` 指定。
+- 仓库发现与同类搜索只返回公开项目，依赖已登录的 GitHub CLI。直接分析和比较公开仓库只需 Git 和网络。Scorecard 不一定收录目标项目。
+- `llm_task` 负责加工文本，`llm_verify` 是执行器的评审步骤。供交付的是实际工作结果，评审结论另列。模型评审不能证明外部事实真实。
+
+按需安装下列组件。浏览器及研究工具可能需要额外安装浏览器、下载模型权重或访问第三方网络。各组依赖相互隔离。
 
 ```bash
-PYTHONPATH=server .venv/bin/python -m pytest server/tests -q   # 53 例
+.venv/bin/python -m venv .venvs/browser_browse
+.venvs/browser_browse/bin/python -m pip install browser-use
+
+.venv/bin/python -m venv .venvs/mem0_memory
+.venvs/mem0_memory/bin/python -m pip install mem0ai litellm chromadb sentence-transformers
+
+.venv/bin/python -m venv .venvs/deep_research
+.venvs/deep_research/bin/python -m pip install gpt-researcher ddgs langchain-mcp-adapters langchain-anthropic langchain-huggingface sentence-transformers
+
+(cd tools/pf && npm ci)
 ```
 
-覆盖：路由契约、规划校验（on_fail/run_if/引用合法性）、失败策略、时间语义解析、预算熔断、迁移与生命周期。
+## 如何管理一次执行
 
-## 质量保障体系（QA）
+1. 任务中心显示计划、执行步骤、错误与质量报告。每份计划最多 6 步，每批最多 3 步。符合条件的失败可重规划一次。条件判断和嵌套输入都会建立依赖。
+2. 需要审批时先展开步骤核对实际输入。批准所有待审项后继续，已完成的并行步骤从原始 JSON 恢复。未决超过 10 分钟会在检查审批时被拒绝。拒绝、取消或修改目标会使未消费的批准失效。
+3. 取消运行中任务时，先显示正在停止。工人会收到进程组终止信号。已发出的模型请求或其他阻塞调用可能要等到返回，取消不会撤销已经发生的外部操作。
+4. 每个数据目录只能运行一个实例。重启时将中断任务标为失败或取消，待审批任务保留。失败重试可能重新执行步骤，重试前先确认外部操作是否已发生。
+5. 默认数据保存在 `data/`，可用 `ASTER_DATA_DIR` 覆写。任务输入、结果、日志、数据库及生成代码可能包含私人内容。删除任务行不会清除全部执行审计和磁盘文件。备份时先停止服务并保存整个目录。
 
-平台自身按"准入-过程-准出-沉淀"四层建设质量闭环：
+## 高风险功能
 
-| 层 | 机制 |
-|---|---|
-| 方案准入 | 计划硬校验（能力/引用/on_fail/run_if 合法性）+ LLM 方案评审（检查单：评审步缺失、L1 步无降级、验收模糊——带问题清单重生成一次） |
-| 过程质量 | 三层质量门：结构校验 → 步骤级 llm_verify 评审 → 交付终检（结论有据/来源可核验/无编造）；未过如实降级 partial，不伪装成功 |
-| 回归准出 | 能力回归用例库（`eval_cases`，完整任务通道真实执行 + promptfoo llm-rubric 质量评分）；最近一次回归失败的能力**禁止启用**（门禁 409，人工 force 越过留审计）；提案应用后自动跑全局回归，通过率低于门槛**自动回滚**+通知 |
-| 经验沉淀 | 集成教训一键转回归用例（LLM 从踩坑记录生成 goal+验收标准）——"辅助步骤失败拖死主链"这类坑从此由门禁自动守住；任务结论蒸馏入语义记忆可检索 |
+| 行为 | 默认与边界 |
+| --- | --- |
+| 暂停 | 设置页暂停会阻止新的 L1、L2 操作，包括已配置自动放行的 L1。已在运行的任务需单独取消 |
+| 运行适配草稿 | 先审查源码与样例，再人工批准 L2 测试。通过记录绑定草稿版本。接入后处理原请求另经运行网关 |
+| 自动安装适配依赖 | 默认关闭。仅在可信独立环境显式设置 `ASTER_ENABLE_AUTO_INSTALL=1` 后可用。只接受简单包名，在对应版本的虚拟环境安装二进制发行包 |
+| 平台自改 | 默认关闭。`ASTER_ENABLE_SELF_IMPROVE=1` 仅适合一次性、可恢复的开发副本。需要干净的 main、Claude CLI 登录和离线前端依赖缓存。人工先批准编码与测试，再核对指定提交后决定是否合并并重启 |
+| 任务结论蒸馏 | 仅在现有本地设置 `memory.distill` 为 `1` 时启用，需要模型及语义记忆环境 |
 
-任务终态输出结构化**质量报告**（验证链结论、证据来源数、降级与重规划记录），结果页直接呈现。
+工人使用独立工作目录和精简环境。GitHub 凭证只供搜索命令使用，公开仓库分析和巡检不继承登录信息，仅复用全局 Git 配置中适用于 GitHub、无认证信息的回环代理。获批的代码仍可凭当前系统用户权限访问文件和网络。不要批准不可信代码。旧安装里已接入的适配器保留原入口和来源，建议逐项复核。自动回滚是尽力恢复，不能替代备份。
 
-## 设计立场
+## 验证和工程评估
 
-- **计划先行，不放自治**：不做"模型自己决定下一步调什么"的开放循环——门禁可审批、审计可回溯、预算可熔断是底线；工人内部可以是受限 agent（如 browser-use 带步数上限与只读约束）
-- **未验证不显示成功**：结构校验、步骤评审、交付终检三层；评审不过如实降级 partial，不伪装
-- **证据分级**：评估外部项目从"项目自述"到"源码实证"五级；本仓库自己的交付说明也遵守同一标准——所有量化结论均有任务实测记录（见 `docs/task-log/`）
-
-## 目录结构
-
-```
-server/aster/        # 主板：orchestrator(gateway/runtime/providers/scheduler/evaluation)
-capabilities/        # 子进程工人（每个能力一个目录，JSON 协议）
-web/                 # Vue3 + Vite SPA（对话首页/DAG 调用图/待办/定时）
-docs/                # PRD、SDD 设计与计划、集成规则、任务日志
-memory/              # 项目记忆（进化教训与状态）
+```bash
+.venv/bin/python -m pytest -q
+.venv/bin/python -m pip check
+bash -n tools/selfapply.sh
+(cd web && pnpm build)
 ```
 
-## License
+测试使用临时数据库、本地工人和回环模型服务，无需个人凭证。GitHub Actions 另执行 Python 静态检查和锁文件构建。详见[工程评估与验收边界](docs/engineering-review.md)、[需求文档](product_requirement.md)和[本次任务日志](docs/task-log/2026-12-29.md)。
 
-[MIT](./LICENSE)
+[MIT License](LICENSE)

@@ -22,23 +22,31 @@ LANG_BY_EXT = {
 }
 
 
-def clone(url: str, sandbox: Path) -> tuple[bool, str]:
-    dest = sandbox / "repo"
-    try:
-        proc = subprocess.run(
-            ["git", "clone", "--depth", "1", url, str(dest)],
-            capture_output=True, text=True, timeout=300,
-        )
-    except subprocess.TimeoutExpired:
-        return False, "克隆超时（>300 秒），仓库可能过大或网络不通"
-    if proc.returncode != 0:
-        err = (proc.stderr or "").strip().splitlines()
-        return False, err[-1] if err else "git clone 失败（原因未知）"
-    return True, ""
+def clone(url: str, sandbox: Path) -> tuple[Path | None, str]:
+    # 只重试一次传输故障，用新目录避免分析半成品。认证失败和仓库不存在直接返回。
+    for attempt in range(2):
+        dest = sandbox / ("repo_retry" if attempt else "repo")
+        args = ["git", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=25"]
+        if attempt:
+            args += ["-c", "http.version=HTTP/1.1"]
+        try:
+            proc = subprocess.run(
+                [*args, "clone", "--depth", "1", "--no-tags", "--", url, str(dest)],
+                capture_output=True, text=True, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if proc.returncode == 0:
+            return dest, ""
+        if not re.search(r"RPC failed|early EOF|expected 'packfile'|expected flush|timed out|"
+                         r"connection (?:reset|closed)|could not resolve|transfer closed|too slow|"
+                         r"HTTP (?:502|503|504)|error: (?:502|503|504)", proc.stderr or "", re.I):
+            return None, "请确认是可访问的公开仓库，并检查 Git 网络配置"
+    return None, "网络中断或超时，已重试一次，请稍后再试"
 
 
 def analyze(dest: Path) -> dict:
-    files = [p for p in dest.rglob("*") if p.is_file() and ".git/" not in str(p)]
+    files = [p for p in dest.rglob("*") if not p.is_symlink() and p.is_file() and ".git" not in p.relative_to(dest).parts]
     total_mb = sum(f.stat().st_size for f in files) / 1048576
     if total_mb > MAX_REPO_MB:
         raise TooLarge(f"仓库工作区约 {total_mb:.0f}MB，超过 {MAX_REPO_MB}MB 上限")
@@ -52,7 +60,7 @@ def analyze(dest: Path) -> dict:
     lang_str = "、".join(f"{l}({c})" for l, c in langs.most_common(5)) or "未识别"
 
     # 测试证据：测试文件/目录的存在性（不等于测试质量——如实措辞）
-    test_files = [p for p in files if "test" in p.name.lower() or "tests" in str(p.parent).lower()]
+    test_files = [p for p in files if "test" in p.name.lower() or "tests" in p.relative_to(dest).parts]
     tests_desc = f"检出 {len(test_files)} 个测试相关文件" if test_files else "未检出测试文件（Phase 1 未验证测试可运行性）"
 
     # 许可证：仅识别常见文件与名称，不解读条款
@@ -72,8 +80,9 @@ def analyze(dest: Path) -> dict:
     readme = ""
     for name in ("README.md", "README_zh.md", "README_cn.md", "README"):
         p = dest / name
-        if p.exists():
-            readme = p.read_text(encoding="utf-8", errors="ignore")[:3000]
+        if not p.is_symlink() and p.is_file():
+            with p.open(encoding="utf-8", errors="ignore") as f:
+                readme = f.read(3000)
             break
 
     # 推测部分：来自 README 的项目自述，一律标注为未经证实的项目声明
@@ -109,6 +118,11 @@ def analyze(dest: Path) -> dict:
             "total_files": len(files),
             "workspace_mb": round(total_mb, 1),
             "tests": tests_desc,
+            "test_files": len(test_files),
+            "manifests": sorted(p.name for p in files if p.parent == dest and p.name in {
+                "requirements.txt", "pyproject.toml", "package.json", "Cargo.toml",
+                "go.mod", "pom.xml", "build.gradle", "Dockerfile", "Gemfile", "composer.json",
+            }),
             "license": license_name,
             "last_commit": last[:120],
         },
@@ -137,13 +151,13 @@ def main() -> int:
         return 4
 
     sandbox = Path(os.environ.get("ASTER_SANDBOX", "."))
-    ok, err = clone(url, sandbox)
-    if not ok:
-        print(json.dumps({"error": f"克隆失败：{err}。可能原因：仓库不存在/私有/网络受限"}, ensure_ascii=False))
+    repo, err = clone(url, sandbox)
+    if not repo:
+        print(json.dumps({"error": f"克隆失败：{err}"}, ensure_ascii=False))
         return 2
 
     try:
-        report = analyze(sandbox / "repo")
+        report = analyze(repo)
     except TooLarge as e:
         print(json.dumps({"error": str(e)}, ensure_ascii=False))
         return 3

@@ -4,6 +4,7 @@ import re
 import subprocess
 
 from ..log import get_logger
+from ..runtime.environment import command_env
 
 log = get_logger("discovery")
 
@@ -12,12 +13,15 @@ def search_repos(query: str, limit: int = 5) -> list[dict]:
     """GitHub 仓库搜索（gh 已认证）。返回标准化元数据列表。"""
     from urllib.parse import quote
     try:
+        # 搜索结果可能交给模型筛选。只查公开仓库，禁止继承模型及无关服务凭证。
+        env = command_env("HOME", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "XDG_CONFIG_HOME")
+        terms = quote(query + " is:public")
         out = subprocess.run(
-            ["gh", "api", f"search/repositories?q={quote(query)}&per_page={limit}&sort=stars"],
-            capture_output=True, text=True, timeout=30,
+            ["gh", "api", "--hostname", "github.com", f"search/repositories?q={terms}&per_page={limit}&sort=stars"],
+            capture_output=True, text=True, timeout=30, env=env,
         )
         if out.returncode != 0:
-            log.warning("gh 搜索失败: %s", out.stderr.strip()[:200])
+            log.warning("gh 搜索失败，退出码 %s", out.returncode)
             return []
         items = json.loads(out.stdout).get("items", [])
         return [
@@ -31,10 +35,10 @@ def search_repos(query: str, limit: int = 5) -> list[dict]:
                 "pushed_at": it.get("pushed_at", ""),
                 "license": (it.get("license") or {}).get("spdx_id", "未知"),
             }
-            for it in items
+            for it in items if it.get("private") is False
         ]
-    except (subprocess.TimeoutExpired, json.JSONDecodeError) as e:
-        log.warning("gh 搜索异常: %s", e)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as e:
+        log.warning("gh 搜索异常: %s", type(e).__name__)
         return []
 
 
