@@ -1,6 +1,6 @@
 # Aster · 本地多能力 Agent
 
-Aster 把自然语言请求转成可查看、可审批、可取消的任务。它可以在没有模型密钥的情况下统计文本、整理给定素材、设置提醒、分析和比较公开 GitHub 仓库。配置 Anthropic 兼容模型后，可以对话、生成计划、加工结果和独立评审。
+Aster 把自然语言请求转成可查看、可审批、可取消的任务。它可以在没有模型密钥的情况下统计文本、整理给定素材、设置提醒、登记人工提案、分析和比较 2 至 5 个公开 GitHub 仓库。配置 Anthropic 兼容模型后，可以对话、生成计划、加工结果和独立评审。
 
 适用于 macOS 或 Linux 上的单用户本地服务。FastAPI 只监听回环地址，SQLite 保存任务与检查点，Vue 提供对话、计划图、任务、审批、候选评估和回放界面。**请勿将端口暴露到公网或共享网络**。本地服务没有多用户身份认证，子进程与工作树也没有操作系统级隔离。
 
@@ -65,8 +65,8 @@ ASTER_MODEL_DISABLED=1 ASTER_DATA_DIR="$PWD/data/demo" .venv/bin/python server/r
 | --- | --- |
 | 暂停 | 设置页暂停会阻止新的 L1、L2 操作，包括已配置自动放行的 L1。已在运行的任务需单独取消 |
 | 运行适配草稿 | 先审查源码与样例，再人工批准 L2 测试。通过记录绑定草稿版本。接入后处理原请求另经运行网关 |
-| 自动安装适配依赖 | 默认关闭。仅在可信独立环境显式设置 `ASTER_ENABLE_AUTO_INSTALL=1` 后可用。只接受简单包名，在对应版本的虚拟环境安装二进制发行包 |
-| 平台自改 | 默认关闭。`ASTER_ENABLE_SELF_IMPROVE=1` 仅适合一次性、可恢复的开发副本。需要干净的 main、Claude CLI 登录和离线前端依赖缓存。人工先批准编码与测试，再核对指定提交后决定是否合并并重启 |
+| 自动安装适配依赖 | 默认关闭。仅在可信独立环境显式设置 `ASTER_ENABLE_AUTO_INSTALL=1` 后可用。只接受简单包名，在对应版本目录安装二进制发行包 |
+| 平台自改 | 输入“平台改进：增加导出功能”，只登记待人工处理的提案。历史自改任务重试同样不会自动改码、切换分支、合并或重启 |
 | 任务结论蒸馏 | 仅在现有本地设置 `memory.distill` 为 `1` 时启用，需要模型及语义记忆环境 |
 
 工人使用独立工作目录和精简环境。GitHub 凭证只供搜索命令使用，公开仓库分析和巡检不继承登录信息，仅复用全局 Git 配置中适用于 GitHub、无认证信息的回环代理。获批的代码仍可凭当前系统用户权限访问文件和网络。不要批准不可信代码。旧安装里已接入的适配器保留原入口和来源，建议逐项复核。自动回滚是尽力恢复，不能替代备份。
@@ -80,6 +80,8 @@ bash -n tools/selfapply.sh
 (cd web && pnpm build)
 ```
 
-测试使用临时数据库、本地工人和回环模型服务，无需个人凭证。GitHub Actions 另执行 Python 静态检查和锁文件构建。详见[工程评估与验收边界](docs/engineering-review.md)、[需求文档](product_requirement.md)和[本次任务日志](docs/task-log/2026-12-29.md)。
+测试需要先运行 `.venv/bin/python -m pip install -r server/requirements-dev.txt`。浏览器验收需要 Playwright 的 Chromium，构建后运行 `.venv/bin/python tools/smoke_ui.py`。
+
+测试使用临时数据库、本地工人和回环模型服务，无需个人凭证。GitHub Actions 另执行 Python 静态检查和锁文件构建。详见[主线验收矩阵](docs/agent-readiness.md)、[工程评估与验收边界](docs/engineering-review.md)、[需求文档](product_requirement.md)和[本次任务日志](docs/task-log/2026-12-29.md)。
 
 [MIT License](LICENSE)

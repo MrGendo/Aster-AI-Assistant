@@ -36,42 +36,22 @@ def l1_auto_allowed(conn: sqlite3.Connection, capability: str) -> bool:
     try:
         names = json.loads(raw)
         return isinstance(names, list) and capability in names
-    except (ValueError, TypeError):
+    except (TypeError, ValueError):
         return False
 
 
-def fingerprint(data) -> str:
-    """绑定完整参数，审计不保存原文。相同对象的键顺序不影响审批。"""
-    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode()).hexdigest()
+def digest(value) -> str:
+    """完整参数和步骤共同确定一次授权，审计表不保存正文。"""
+    data = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
-def _reject(conn, call_id: int, actor: str, now: int) -> None:
-    conn.execute("UPDATE approvals SET decision='rejected', decided_at=?, decided_by=? "
-                 "WHERE tool_call_id=? AND decision IS NULL", (now, actor, call_id))
-    conn.execute("UPDATE tool_calls SET status=?, finished_at=? WHERE id=?",
-                 ("timeout" if actor == "timeout" else "rejected", now, call_id))
-    reason = "审批已超时，请核对操作后重新发起" if actor == "timeout" else "已拒绝该操作"
-    task = conn.execute("UPDATE tasks SET status='failed', error=?, updated_at=? "
-                        "WHERE id=(SELECT task_id FROM tool_calls WHERE id=?) "
-                        "AND status='awaiting_user' RETURNING id", (reason, now, call_id)).fetchone()
-    if task:
-        invalidate(conn, task["id"])
+def check(conn, capability, risk, task_id=None, args_digest="") -> str:
+    return authorize(conn, capability, risk, task_id, args_digest)[0]
 
 
-def invalidate(conn, task_id: int) -> None:
-    """取消、编辑或拒绝后，未消费的批准和同批未决审批都不应继续有效。调用方持有写事务。"""
-    now = int(time.time())
-    conn.execute("UPDATE approvals SET decision='rejected', decided_by='invalidated', decided_at=? "
-                 "WHERE decision IS NULL AND tool_call_id IN "
-                 "(SELECT id FROM tool_calls WHERE task_id=?)", (now, task_id))
-    conn.execute("UPDATE tool_calls SET status='invalidated', finished_at=? "
-                 "WHERE task_id=? AND status IN ('approved','pending')", (now, task_id))
-
-
-def authorize(conn: sqlite3.Connection, capability: str, risk: str, task_id: int | None = None,
-              args_digest: str = "", reason: str = "") -> tuple[str, int | None]:
-    """审批检查与领取在同一写事务内完成，避免并行步骤同时消费一次批准。"""
+def authorize(conn, capability, risk, task_id=None, args_digest="", reason="") -> tuple[str, int | None]:
+    """检查、发单、消费批准在同一个写事务里完成。返回准确的审计行，避免并行串单。"""
     now = int(time.time())
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
@@ -81,62 +61,83 @@ def authorize(conn: sqlite3.Connection, capability: str, risk: str, task_id: int
             return "paused", None
         auto = risk == "L0" or (risk == "L1" and l1_auto_allowed(conn, capability))
         if not auto:
-            row = conn.execute(
-                "SELECT tc.id, tc.status, a.requested_at FROM tool_calls tc "
-                "JOIN approvals a ON a.tool_call_id=tc.id "
-                "WHERE tc.task_id IS ? AND tc.capability=? AND tc.risk=? AND tc.args_digest=? "
-                "ORDER BY tc.id DESC LIMIT 1", (task_id, capability, risk, args_digest),
-            ).fetchone()
-            if row:
-                if row["status"] == "approved":
-                    conn.execute("UPDATE tool_calls SET status='running' WHERE id=?", (row["id"],))
-                    return "allowed", row["id"]
-                if row["status"] == "pending":
-                    if row["requested_at"] > now - APPROVAL_TIMEOUT_S:
-                        return "pending", row["id"]
-                    _reject(conn, row["id"], "timeout", now)
-                    return "denied", row["id"]
-                if row["status"] in ("rejected", "timeout") and task_id is not None:
-                    return "denied", row["id"]
-
+            previous = conn.execute(
+                "SELECT tc.id, tc.status, a.id AS aid, a.decision, a.requested_at FROM tool_calls tc "
+                "JOIN approvals a ON a.tool_call_id=tc.id WHERE tc.task_id IS ? AND tc.capability=? "
+                "AND tc.risk=? AND tc.args_digest=? ORDER BY tc.id DESC LIMIT 1",
+                (task_id, capability, risk, args_digest)).fetchone()
+            if previous:
+                if previous["decision"] is None:
+                    if previous["requested_at"] <= now - APPROVAL_TIMEOUT_S:
+                        _reject(conn, previous["aid"], "timeout", now)
+                        return "denied", None
+                    return "pending", None
+                if previous["status"] in ("rejected", "timeout"):
+                    return "denied", None
+                if previous["status"] == "approved" and previous["decision"] == "approved":
+                    conn.execute("UPDATE tool_calls SET status='running' WHERE id=?", (previous["id"],))
+                    return "allowed", previous["id"]
         call_id = conn.execute(
             "INSERT INTO tool_calls(task_id, capability, risk, status, args_digest, started_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (task_id, capability, risk, "approved_auto" if auto else "pending", args_digest, now),
-        ).lastrowid
+            "VALUES(?,?,?,?,?,?)", (task_id, capability, risk,
+                                     "approved_auto" if auto else "pending", args_digest, now)).lastrowid
         if auto:
             return "allowed", call_id
-        conn.execute("INSERT INTO approvals(tool_call_id, risk, reason, requested_at) "
-                     "VALUES(?,?,?,?)", (call_id, risk, reason or f"请确认执行 {capability}（{risk}）", now))
-        return "pending", call_id
+        conn.execute(
+            "INSERT INTO approvals(tool_call_id, risk, reason, requested_at) VALUES(?,?,?,?)",
+            (call_id, risk, reason or f"能力 {capability}（风险 {risk}）请求执行，请确认", now))
+        return "pending", None
 
 
-def check(conn, capability: str, risk: str, task_id: int | None = None,
-          args_digest: str = "") -> str:
-    return authorize(conn, capability, risk, task_id, args_digest)[0]
+def _reject(conn, aid, actor, now):
+    row = conn.execute(
+        "SELECT tc.id, tc.task_id FROM approvals a JOIN tool_calls tc ON a.tool_call_id=tc.id "
+        "WHERE a.id=? AND a.decision IS NULL", (aid,)).fetchone()
+    if not row:
+        return False
+    conn.execute("UPDATE approvals SET decision='rejected', decided_at=?, decided_by=? WHERE id=?",
+                 (now, actor, aid))
+    conn.execute("UPDATE tool_calls SET status=?, finished_at=? WHERE id=?",
+                 ("timeout" if actor == "timeout" else "rejected", now, row["id"]))
+    reason = "审批超时，请重新提交任务" if actor == "timeout" else "已拒绝执行"
+    changed = conn.execute(
+        "UPDATE tasks SET status='failed', error=?, updated_at=? WHERE id=? AND status='awaiting_user'",
+        (reason, now, row["task_id"])).rowcount
+    if changed:
+        conn.execute("UPDATE task_steps SET status='skipped', error=?, finished_at=? "
+                     "WHERE task_id=? AND status IN ('pending','running')", (reason, now, row["task_id"]))
+        invalidate(conn, row["task_id"])
+    return True
+
+
+def invalidate(conn, task_id):
+    """任务取消、改目标或结束后，未使用的审批失效。由调用者提交事务。"""
+    now = int(time.time())
+    conn.execute("UPDATE approvals SET decision='rejected', decided_at=?, decided_by='cancelled' "
+                 "WHERE decision IS NULL AND tool_call_id IN "
+                 "(SELECT id FROM tool_calls WHERE task_id=?)", (now, task_id))
+    conn.execute("UPDATE tool_calls SET status='cancelled', finished_at=? "
+                 "WHERE task_id=? AND status IN ('pending','approved')", (now, task_id))
 
 
 def decide(conn: sqlite3.Connection, approval_id: int, decision: str) -> bool:
-    """只允许未过期、未决定的审批单落定一次。"""
     if decision not in ("approved", "rejected"):
         return False
     now = int(time.time())
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT tool_call_id, requested_at FROM approvals "
-                           "WHERE id=? AND decision IS NULL", (approval_id,)).fetchone()
+        row = conn.execute(
+            "SELECT * FROM approvals WHERE id=? AND decision IS NULL", (approval_id,)).fetchone()
         if not row:
             return False
-        call_id = row["tool_call_id"]
         if row["requested_at"] <= now - APPROVAL_TIMEOUT_S:
-            _reject(conn, call_id, "timeout", now)
+            _reject(conn, approval_id, "timeout", now)
             return False
         if decision == "rejected":
-            _reject(conn, call_id, "user", now)
-        else:
-            conn.execute("UPDATE approvals SET decision='approved', decided_at=?, decided_by='user' "
-                         "WHERE id=?", (now, approval_id))
-            conn.execute("UPDATE tool_calls SET status='approved' WHERE id=?", (call_id,))
+            return _reject(conn, approval_id, "user", now)
+        conn.execute("UPDATE approvals SET decision='approved', decided_at=?, decided_by='user' "
+                     "WHERE id=?", (now, approval_id))
+        conn.execute("UPDATE tool_calls SET status='approved' WHERE id=?", (row["tool_call_id"],))
         return True
 
 
@@ -144,8 +145,6 @@ def expire_stale(conn: sqlite3.Connection) -> int:
     now = int(time.time())
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute("SELECT tool_call_id FROM approvals WHERE decision IS NULL "
-                            "AND requested_at<=?", (now - APPROVAL_TIMEOUT_S,)).fetchall()
-        for row in rows:
-            _reject(conn, row["tool_call_id"], "timeout", now)
-    return len(rows)
+        rows = conn.execute("SELECT id FROM approvals WHERE decision IS NULL AND requested_at<=?",
+                            (now - APPROVAL_TIMEOUT_S,)).fetchall()
+        return sum(_reject(conn, r["id"], "timeout", now) for r in rows)

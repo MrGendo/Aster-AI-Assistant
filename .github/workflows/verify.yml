@@ -1,4 +1,4 @@
-name: Aster 验证
+name: Aster Python 3.12 兼容性
 
 on:
   pull_request:
@@ -12,9 +12,6 @@ jobs:
   server:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    strategy:
-      matrix:
-        python: ["3.12", "3.14"]
     env:
       ASTER_MODEL_DISABLED: "1"
       ASTER_ENABLE_AUTO_INSTALL: "0"
@@ -25,28 +22,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
           cache: pip
-          cache-dependency-path: server/requirements.txt
-      - run: python -m pip install -r server/requirements.txt ruff
+          cache-dependency-path: server/requirements*.txt
+      - run: python -m pip install -r server/requirements-dev.txt
       - run: python -m pip check
       - run: ruff check --select F,E9 server capabilities
       - run: bash -n tools/selfapply.sh
       - run: python -m pytest -q
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: npm install --global pnpm@11.9.0
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm build

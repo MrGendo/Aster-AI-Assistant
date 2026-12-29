@@ -25,10 +25,12 @@ def list_cases(capability: str | None = None) -> list[dict]:
 @router.post("/eval/cases")
 def add_case(body: dict) -> dict:
     import time as _t
+    if not all(isinstance(body.get(k, ""), str) for k in ("capability", "name", "goal", "expect", "source")):
+        raise HTTPException(422, "用例字段必须是文本")
     cap = (body.get("capability") or "*").strip()
     name = (body.get("name") or "").strip()
     goal = (body.get("goal") or "").strip()
-    if not name or not goal:
+    if not name or not goal or len(goal) > 4000 or len(name) > 120:
         raise HTTPException(422, "name 与 goal 必填")
     conn = connect()
     try:

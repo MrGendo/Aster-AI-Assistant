@@ -1,21 +1,19 @@
 # Stage 3 规划器：目标 + 能力清单 → 多步计划（DAG-lite，顺序引用即无环）
-# 铁律：计划必过硬校验；非法计划返回 None，由执行器明确记录失败原因
+# 铁律：计划必过硬校验；规划失败必须明确告知，不能伪装成完成
 import json
 import re
-import sqlite3
 
-from ..gateway.core import _get_setting
+import sqlite3
 from ..log import get_logger
 from ..providers import router as provider
 from ..runtime import registry
 
 log = get_logger("planner")
-REF_RE = re.compile(r"\$(\d{1,6})\.(\w+)")
 
 MAX_STEPS = 6  # 失控闸一：步数上限（PRD §7.6）
 
 # run_if 条件语法：$N.key（真值）/ == / != / contains 字面值（P1 条件步骤）
-RUN_IF_RE = re.compile(r"^\$(\d{1,6})\.(\w+)(?:\s*(==|!=|contains)\s*(.+))?$")
+RUN_IF_RE = re.compile(r"^\$(\d+)\.(\w+)(?:\s*(==|!=|contains)\s*(.+))?$")
 
 PLAN_PROMPT = """你是任务规划器。基于目标与可用能力清单，产出多步协作计划。
 只输出 JSON：{{"steps":[{{"seq":1,"capability":"能力名","desc":"这步做什么",
@@ -52,121 +50,117 @@ def _cap_lines(conn: sqlite3.Connection) -> str:
         "FROM capabilities c LEFT JOIN capability_stats s ON s.capability_id=c.id "
         "WHERE c.status='active'"
     ).fetchall()
-    # 提案只改变规划器看到的候选集，不得借提示或排序启用已停用的能力。
-    order = json.loads(_get_setting(conn, "evo.cap_order", "[]"))
-    enabled = json.loads(_get_setting(conn, "evo.cap_enabled", "[]"))
-    hint = json.loads(_get_setting(conn, "evo.route_hint", '""'))
+    # 受控进化只影响规划建议，不得让已停用能力绕过执行时的状态检查。
+    settings = {}
+    for item in conn.execute("SELECT key,value FROM settings WHERE key IN "
+                             "('evo.cap_order','evo.cap_enabled','evo.route_hint')"):
+        try:
+            settings[item["key"]] = json.loads(item["value"])
+        except ValueError:
+            continue
+    preferred = settings.get("evo.cap_order", [])
+    if isinstance(preferred, list):
+        rows.sort(key=lambda r: preferred.index(r["name"]) if r["name"] in preferred else len(preferred))
+    enabled = settings.get("evo.cap_enabled")
     lines = []
-    if isinstance(hint, str) and hint:
-        lines.append(f"人工审核的路由偏好（仅供参考）：{hint[:300]}")
-    if isinstance(order, list) and order:
-        rows.sort(key=lambda r: order.index(r["name"]) if r["name"] in order else len(order))
     for r in rows:
         if isinstance(enabled, list) and enabled and r["name"] not in enabled:
             continue
         d = json.loads(r["descriptor_json"])
         rate = f"{r['ok']}/{r['calls']}" if r["calls"] else "新"
         lines.append(f"- {r['name']}：{d.get('purpose', '')}｜输入 {d.get('input', '')}"
-                     f"｜成功率 {rate}")
+                     f"｜输出 {d.get('output', '')}｜风险 {r['risk_level']}｜成功率 {rate}")
+    lines.append("- llm_verify：核验指定上游产出，input 必须引用待核验内容，verify 填验收标准")
+    hint = settings.get("evo.route_hint")
+    if isinstance(hint, str) and hint:
+        lines.append(f"路由偏好（不得改变验收标准、权限或步骤限制）：{hint[:300]}")
     return "\n".join(lines)
 
 
-def _strings(value):
-    if isinstance(value, dict):
-        for child in value.values():
-            yield from _strings(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _strings(child)
-    elif isinstance(value, str):
-        yield value
+REF_RE = re.compile(r"\$(\d{1,6})\.(\w+)")
 
 
-def input_references(step: dict) -> set[tuple[int, str]]:
-    """评审必须实际收到被评审的产物，用产物判断是否运行不算传入材料。"""
-    return {(int(n), key) for value in _strings(step.get("input"))
-            for n, key in REF_RE.findall(value)}
+def references(value):
+    """校验、DAG 和执行共用引用语法。只解析值，不能让模型动态改写参数名。"""
+    if isinstance(value, str):
+        for m in REF_RE.finditer(value):
+            yield int(m[1]), m[2]
+    elif isinstance(value, (list, dict)):
+        for item in (value.values() if isinstance(value, dict) else value):
+            yield from references(item)
 
 
-def references(step: dict) -> set[tuple[int, str]]:
-    """校验、建图和调度共用一套引用规则，条件本身也是依赖。"""
-    refs = input_references(step)
-    if cond := step.get("run_if"):
-        match = RUN_IF_RE.fullmatch(cond.strip())
-        refs.add((int(match[1]), match[2]))
-    return refs
+def dependencies(step: dict) -> list[int]:
+    return sorted({n for n, _ in references([step["input"], step.get("run_if")])})
 
 
 def resolve(value, outputs: dict):
-    """整值引用保留数组和对象类型，只有嵌入句子的引用才转成文本。"""
+    """完整引用保留列表、数字、对象等原始类型。只有嵌在句子里的引用才转文本。"""
+    if isinstance(value, list):
+        return [resolve(item, outputs) for item in value]
     if isinstance(value, dict):
         return {k: resolve(v, outputs) for k, v in value.items()}
-    if isinstance(value, list):
-        return [resolve(v, outputs) for v in value]
     if not isinstance(value, str):
         return value
 
-    def lookup(match):
-        n, key = int(match[1]), match[2]
-        if n not in outputs or key not in outputs[n]:
-            raise ValueError(f"缺少上游产出 {match[0]}")
+    def lookup(m):
+        n, key = int(m[1]), m[2]
+        if key not in outputs.get(n, {}):
+            raise ValueError(f"步骤 {n} 无可用输出 {key}")
         return outputs[n][key]
 
-    def render(match):
-        obj = lookup(match)
-        return obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+    def inline(m):
+        v = lookup(m)
+        return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
-    exact = REF_RE.fullmatch(value)
-    return lookup(exact) if exact else REF_RE.sub(render, value)
+    match = REF_RE.fullmatch(value)
+    return lookup(match) if match else REF_RE.sub(inline, value)
 
 
 def validate_plan(plan: dict, conn: sqlite3.Connection, known_keys: dict[int, set] | None = None,
-                  start: int | None = None) -> list[dict]:
-    """只接受连续、唯一的步骤和已声明的前向数据流。重规划从指定的新序号开始。"""
+                  *, start_seq: int | None = None) -> list[dict]:
+    """检查输入、能力、依赖和连续序号。重规划只允许引用已完成步骤。"""
     steps = plan.get("steps") if isinstance(plan, dict) else None
     if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
         return []
     seen = dict(known_keys or {})
-    if start is None:
-        start = steps[0].get("seq", max(seen) + 1) if seen and isinstance(steps[0], dict) else 1
-    if type(start) is not int or start <= max(seen, default=0):
+    first = start_seq or (max(seen, default=0) + 1)
+    if known_keys and start_seq is None and isinstance(steps[0], dict):
+        first = steps[0].get("seq", first)
+    if type(first) is not int or first <= max(seen, default=0):
         return []
     checked = []
-    for seq, raw in enumerate(steps, start):
+    for expected, raw in enumerate(steps, first):
         if not isinstance(raw, dict):
             return []
-        st = {"seq": seq, "input": {}, "output_key": "output", **raw}
-        if type(st["seq"]) is not int or st["seq"] != seq or not isinstance(st["input"], dict):
-            return []
-        if not isinstance(st["output_key"], str) or not re.fullmatch(r"\w{1,64}", st["output_key"]):
-            return []
-        name = st.get("capability")
-        if not isinstance(name, str) or not isinstance(st.get("desc", ""), str):
+        seq = raw.get("seq", expected)
+        name, key = raw.get("capability"), raw.get("output_key", "output")
+        inputs = raw.get("input", {})
+        fallback = raw.get("fallback") or []
+        cond = raw.get("run_if") or ""
+        if (type(seq) is not int or seq != expected or not isinstance(name, str)
+                or not isinstance(key, str) or not re.fullmatch(r"\w{1,64}", key)
+                or not isinstance(inputs, dict) or not isinstance(fallback, list)
+                or len(fallback) > 3 or not isinstance(cond, str)
+                or (cond and not RUN_IF_RE.fullmatch(cond.strip()))):
             return []
         if name == "llm_verify":
-            if not isinstance(st.get("verify"), str) or not st["verify"].strip():
-                return []
-            if not input_references(st):
+            if (not isinstance(raw.get("verify"), str) or not raw["verify"].strip()
+                    or not list(references(inputs)) or fallback):
                 return []
         elif not registry.get_active(conn, name):
             return []
-        fallback = st.get("fallback", [])
-        if (not isinstance(fallback, list) or len(fallback) > 3
-                or any(not isinstance(c, str) or c in (name, "llm_task", "llm_verify")
-                       or not registry.get_active(conn, c) for c in fallback)
-                or (fallback and name in ("llm_task", "llm_verify"))):
+        if any(not isinstance(x, str) or x in (name, "llm_verify", "llm_task")
+               or not registry.get_active(conn, x) for x in fallback):
             return []
-        cond = st.get("run_if")
-        if cond and (not isinstance(cond, str) or not RUN_IF_RE.fullmatch(cond.strip())):
+        if any(k not in seen.get(n, ()) for n, k in references([inputs, cond])):
             return []
-        if any(key not in seen.get(n, ()) for n, key in references(st)):
-            return []
-        mode = str(st.get("on_fail") or "abort")
-        st["on_fail"] = ("skip" if "skip" in mode else "retry" if "retry" in mode else "abort")
-        if name == "llm_verify":
-            st["on_fail"] = "abort"
-        checked.append(st)
-        seen[seq] = {st["output_key"]}
+        fail = str(raw.get("on_fail", "abort"))
+        policy = "skip" if fail in ("skip", "skip_to_next") else "retry" if fail == "retry" else "abort"
+        checked.append({**raw, "seq": seq, "input": inputs, "output_key": key,
+                        "fallback": fallback, "run_if": cond.strip(),
+                        "on_fail": "abort" if name == "llm_verify" else policy})
+        seen[seq] = {key}
     return checked
 
 
@@ -188,7 +182,8 @@ def make_plan(conn: sqlite3.Connection, goal: str,
     except Exception as e:
         log.info("计划生成失败: %s", e)
         return None
-    return validate_plan(plan, conn) or None
+    steps = validate_plan(plan, conn)
+    return steps or None
 
 
 def replan(conn: sqlite3.Connection, goal: str, done: list[dict],
@@ -223,10 +218,10 @@ def replan(conn: sqlite3.Connection, goal: str, done: list[dict],
         log.info("重规划失败: %s", e)
         return None
     known = {d["seq"]: set(d["keys"]) for d in done}
-    steps = validate_plan(plan, conn, known_keys=known, start=next_seq)
+    steps = validate_plan(plan, conn, known_keys=known, start_seq=next_seq)
     if not steps:
         # 拒因留痕：没有它只能盲猜 LLM 违了哪条契约
-        log.info("重规划未通过硬校验")
+        log.info("重规划未通过校验")
     return steps or None
 
 
@@ -261,15 +256,13 @@ def review_plan(conn: sqlite3.Connection, task_id: int | None,
     except Exception as e:
         log.info("计划评审执行失败（用原计划）: %s", e)
         return steps
-    if task_id:
-        from .core import _budget_exceeded
-        from ..runtime.runner import cancelled
-        if _budget_exceeded(conn, task_id) or cancelled(conn, task_id):
-            return steps
+    from .core import _budget_exceeded
+    if task_id and _budget_exceeded(conn, task_id):
+        return steps
     if not issues:
         log.info("计划评审通过，无问题")
         return steps
-    log.info("计划评审发现 %d 个问题，重新生成", len(issues))
+    log.info("计划评审发现 %d 个问题，重生成：%s", len(issues), "；".join(issues)[:200])
     try:
         raw2, used2 = provider.chat_with_usage(
             [{"role": "user", "content": goal}],

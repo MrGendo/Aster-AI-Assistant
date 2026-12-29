@@ -1,6 +1,10 @@
 #!/bin/bash
 # 仅接管调用进程和审批对应的合并提交，不按端口清理其他服务。
 set -eu
+if [[ "${ASTER_ENABLE_SELF_IMPROVE:-}" != 1 ]]; then
+  echo "自改脚本默认关闭，平台仅登记人工提案。" >&2
+  exit 1
+fi
 TASK_ID="$1"
 SERVER_PID="$2"
 MERGE="$3"

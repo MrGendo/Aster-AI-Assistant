@@ -65,10 +65,14 @@ def analyze(dest: Path) -> dict:
 
     # 许可证：仅识别常见文件与名称，不解读条款
     license_name = "未检出"
-    for p in files:
-        if p.name.upper().startswith("LICENSE") or p.name.upper() == "COPYING":
-            license_name = f"存在 {p.name}（条款需人工确认）"
-            break
+    root_files = {p.name for p in files if p.parent == dest}
+    licenses = sorted(n for n in root_files if n.upper().startswith(("LICENSE", "LICENCE", "COPYING")))
+    manifest_names = {"requirements.txt", "pyproject.toml", "package.json", "Cargo.toml",
+                      "go.mod", "pom.xml", "Gemfile", "Dockerfile", "build.gradle"}
+    manifests = sorted(str(p.relative_to(dest)) for p in files
+                       if p.name in manifest_names and len(p.relative_to(dest).parts) <= 2)
+    if licenses:
+        license_name = f"存在 {licenses[0]}（条款需人工确认）"
 
     # 最近提交（浅克隆即最新一条）
     try:
@@ -80,9 +84,9 @@ def analyze(dest: Path) -> dict:
     readme = ""
     for name in ("README.md", "README_zh.md", "README_cn.md", "README"):
         p = dest / name
-        if not p.is_symlink() and p.is_file():
-            with p.open(encoding="utf-8", errors="ignore") as f:
-                readme = f.read(3000)
+        if p in files:
+            with p.open(encoding="utf-8", errors="ignore") as reader:
+                readme = reader.read(3000)
             break
 
     # 推测部分：来自 README 的项目自述，一律标注为未经证实的项目声明
@@ -115,14 +119,14 @@ def analyze(dest: Path) -> dict:
     return {
         "verified": {  # 以下均为从代码/克隆中直接观测到的事实
             "languages": lang_str,
+            "test_files": len(test_files),
+            "license_files": licenses,
+            "manifests": manifests,
+            "commit": subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, timeout=10).stdout.strip(),
             "total_files": len(files),
             "workspace_mb": round(total_mb, 1),
             "tests": tests_desc,
-            "test_files": len(test_files),
-            "manifests": sorted(p.name for p in files if p.parent == dest and p.name in {
-                "requirements.txt", "pyproject.toml", "package.json", "Cargo.toml",
-                "go.mod", "pom.xml", "build.gradle", "Dockerfile", "Gemfile", "composer.json",
-            }),
             "license": license_name,
             "last_commit": last[:120],
         },
@@ -153,7 +157,7 @@ def main() -> int:
     sandbox = Path(os.environ.get("ASTER_SANDBOX", "."))
     repo, err = clone(url, sandbox)
     if not repo:
-        print(json.dumps({"error": f"克隆失败：{err}"}, ensure_ascii=False))
+        print(json.dumps({"error": f"克隆失败：{err}。可能原因：仓库不存在/私有/网络受限"}, ensure_ascii=False))
         return 2
 
     try:
@@ -162,6 +166,7 @@ def main() -> int:
         print(json.dumps({"error": str(e)}, ensure_ascii=False))
         return 3
 
+    report["repo_url"] = url
     print(json.dumps(report, ensure_ascii=False))
     return 0
 

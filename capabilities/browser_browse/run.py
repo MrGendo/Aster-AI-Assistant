@@ -2,7 +2,7 @@
 # 定位：web_fetch 的升级版——JS 渲染页面、需要点击/滚动后才能看到的内容
 # 配置路线（实测收敛）：
 #   1. LLM 用 browser_use 自带 ChatAnthropic（原生 langchain 类缺 provider 属性会被拒）
-#   2. GLM 走 ANTHROPIC_BASE_URL 环境变量（与 claude CLI 同源）
+#   2. GLM 走 ANTHROPIC_BASE_URL 环境变量（由执行器统一传入）
 #   3. NO_PROXY 必须旁路 localhost——否则 SOCKS 代理拦截本地 CDP 调试端口
 # 风险说明：浏览器可交互（点击/输入），故为 L1：默认需确认，可在设置中逐能力开自动
 import asyncio

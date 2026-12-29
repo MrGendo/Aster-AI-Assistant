@@ -1,7 +1,7 @@
 # 发现与评估 API（Stage 2）：候选看板 / 评估 / 草稿 / 隔离测试 / 接入 / 版本 / 巡检
 import json
-import re
 import time
+import re
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
@@ -17,8 +17,8 @@ router = APIRouter(tags=["discovery"])
 @router.post("/candidates")
 def submit_candidate(body: dict, bg: BackgroundTasks) -> dict:
     """提交仓库链接：登记候选（幂等）→ 后台跑评估流水线"""
-    url = body["repo_url"].strip().rstrip("/") if isinstance(body.get("repo_url"), str) else ""
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", url):
+    url = str(body.get("repo_url") or "").strip().rstrip("/")
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url):
         raise HTTPException(422, "需要 https://github.com/<owner>/<repo> 链接")
     conn = connect()
     try:
@@ -87,7 +87,7 @@ def candidate_report(cid: int) -> dict:
 
 @router.post("/candidates/{cid}/scaffold")
 def gen_scaffold(cid: int) -> dict:
-    """通过配置的模型生成适配草稿，运行草稿需另行 L2 审批"""
+    """生成适配草稿（调用配置的模型；运行草稿另行 L2 审批）"""
     conn = connect()
     try:
         return scaffold.generate(conn, cid)
@@ -100,7 +100,7 @@ def get_draft(cid: int) -> dict:
     from ..integration.scaffold import DRAFT_DIR
     meta = DRAFT_DIR / str(cid) / "meta.json"
     script = DRAFT_DIR / str(cid) / "adapter.py"
-    if not meta.exists():
+    if not meta.is_file() or not script.is_file():
         raise HTTPException(404, "草稿不存在")
     return json.loads(meta.read_text()) | {"script": script.read_text()}
 
@@ -128,16 +128,10 @@ def integrate(cid: int) -> dict:
     """正式接入：candidate→capability（首个版本），生命周期走完并登记版本历史"""
     conn = connect()
     try:
-        cand = conn.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()
-        if not cand:
-            raise HTTPException(404, "候选不存在")
-        if cand["lifecycle"] != lifecycle.PENDING_APPROVAL:
-            raise HTTPException(409, f"候选处于 {cand['lifecycle']}，须先完成隔离测试并等待批准")
         try:
-            name = scaffold.activate(conn, cid)
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
-        return {"ok": True, "capability": name}
+            return scaffold.activate(conn, cid)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, str(exc)) from None
     finally:
         conn.close()
 
@@ -191,9 +185,10 @@ def rollback(name: str, version_id: int) -> dict:
         cap = conn.execute("SELECT * FROM capabilities WHERE name=?", (name,)).fetchone()
         if not cap:
             raise HTTPException(404, "能力不存在")
-        target = conn.execute("SELECT * FROM capability_versions WHERE id=? AND capability_id=?",
+        target = conn.execute("SELECT * FROM capability_versions WHERE id=? AND capability_id=? "
+                              "AND status IN ('active','archived')",
                               (version_id, cap["id"])).fetchone()
-        if not target or target["status"] not in ("archived", "active"):
+        if not target:
             raise HTTPException(404, "目标版本不存在")
         now = int(time.time())
         with tx(conn):
@@ -221,8 +216,8 @@ def get_watchlist() -> list[dict]:
 
 @router.post("/watchlist")
 def add_watch(body: dict) -> dict:
-    url = body["repo_url"].strip().rstrip("/") if isinstance(body.get("repo_url"), str) else ""
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", url):
+    url = str(body.get("repo_url") or "").strip().rstrip("/")
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url):
         raise HTTPException(422, "需要 GitHub 仓库链接")
     conn = connect()
     try:

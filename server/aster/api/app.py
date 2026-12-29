@@ -1,5 +1,6 @@
 # FastAPI 应用：REST + SSE（任务进度轮询推送）
 import fcntl
+import time
 from contextlib import asynccontextmanager, closing
 
 from fastapi import FastAPI, Request
@@ -11,7 +12,6 @@ from ..config import DATA_DIR
 from ..db import connect, migrate
 from ..gateway import core as gateway
 from ..runtime import registry
-from ..orchestrator import core
 from ..watch import loop as watch_loop
 from . import caps, chat, discovery, evals, evolution, memories, schedules, system, tasks, todos
 
@@ -34,20 +34,8 @@ async def _services():
         migrate(conn)
         registry.ensure_builtin(conn)
         gateway.expire_stale(conn)
-        core.recover_interrupted(conn)
-        with conn:
-            for name, goal, ctrl in [
-                ("仓库分析", "分析 https://github.com/asg017/sqlite-vec 的基本情况", 0),
-                ("热点日报", "把这几条热点整理成日报：A 发布新模型；B 发布新模型引起讨论；C 通过新法案", 0),
-                ("对照-文本统计", "统计这段文本的字数：受控进化对照任务", 1),
-            ]:
-                cur = conn.execute("INSERT OR IGNORE INTO replay_set(name, task_goal, is_control) "
-                                   "VALUES(?,?,?)", (name, goal, ctrl))
-                # 0009 先于种子执行，新安装需要在第一次登记回放项时同步生成用例。
-                if cur.rowcount:
-                    conn.execute("INSERT INTO eval_cases(capability,name,goal,expect,source,created_at) "
-                                 "VALUES('*',?,?,?,'replay_seed',strftime('%s','now'))",
-                                 (name, goal, "输出切题且包含具体事实或结果"))
+        _recover(conn)
+        _seed(conn)
     stop_watch = watch_loop.start()
     try:
         scheduler.start()
@@ -106,3 +94,33 @@ def create_app() -> FastAPI:
     if dist.exists():
         app.mount("/", CachedStatic(directory=dist, html=True), name="web")
     return app
+
+
+def _recover(conn):
+    """单实例启动时收束前次中断的任务。保留产物和等待人工确认的任务，不自动重放副作用。"""
+    from ..orchestrator import core
+    now = int(time.time())
+    for row in conn.execute("SELECT id FROM tasks WHERE status IN "
+                            "('pending','planning','executing','verifying')").fetchall():
+        core._fail(conn, row["id"], "服务在执行期间中断，请核对已有结果后手动重试")
+    with conn:
+        conn.execute("UPDATE runs SET finished_at=?,error='服务中断' WHERE finished_at IS NULL", (now,))
+        conn.execute("UPDATE tool_calls SET finished_at=?,status='failed' "
+                     "WHERE status IN ('running','approved_auto') AND finished_at IS NULL", (now,))
+
+
+def _seed(conn):
+    # 初装时迁移 0009 早于回放集写入。只在空库首次引导，不能复活用户删掉的回归用例。
+    with conn:
+        first = not conn.execute("SELECT 1 FROM replay_set LIMIT 1").fetchone()
+        for name, goal, control in [
+            ("仓库分析", "分析 https://github.com/asg017/sqlite-vec 的基本情况", 0),
+            ("热点日报", "日报：A 发布新模型；B 发布新模型引起讨论；C 通过新法案", 0),
+            ("对照-文本统计", "统计这段文本的字数：受控进化对照任务", 1),
+        ]:
+            conn.execute("INSERT OR IGNORE INTO replay_set(name,task_goal,is_control) VALUES(?,?,?)",
+                         (name, goal, control))
+        if first and not conn.execute("SELECT 1 FROM eval_cases LIMIT 1").fetchone():
+            conn.execute("INSERT INTO eval_cases(capability,name,goal,expect,source,created_at) "
+                         "SELECT '*',name,task_goal,?,'replay_seed',? FROM replay_set",
+                         ("回答切题，包含可检查的事实，不能是空结果、拒绝或报错", int(time.time())))

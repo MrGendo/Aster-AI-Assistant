@@ -1,23 +1,10 @@
-/* 布局和组件配色由 App.vue 定义。 */
-:root { color-scheme: light dark; }
-:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-a { color: var(--accent); }
-pre { overflow: auto; }
-@media (max-width: 720px) {
-  #app .shell { flex-direction: column; }
-  #app .side { z-index: 2; flex-direction: row; width: 100%; height: auto; align-items: center;
-               overflow-x: auto; white-space: nowrap; padding: 8px; background: var(--bg); }
-  #app .brand { margin: 0 8px; }
-  #app .side-status { display: none; }
-  #app main { width: 100%; padding: 16px; }
-  #app .chat-home { height: calc(100dvh - 88px); margin: 0; padding: 0; }
-  #app .chat-top { padding-top: 0; }
-  #app .chat-top .hint { display: none; }
-  #app .chat-title { flex: 1; }
-  #app .chat-empty { grid-template-columns: 1fr; }
-  #app .chat-empty button { padding: 10px 14px; }
-  #app .task-bub { width: 100%; }
-  #app .task-row, #app .row, #app .row-actions, #app .approval-inline { flex-wrap: wrap; }
-  #app .task-row .goal { min-width: 45%; }
-  #app .notif-panel { position: fixed; top: 56px; right: 10px; max-width: 92vw; }
+/* 基础排版，主题变量与组件样式由 App.vue 管理。 */
+:root {
+  color-scheme: light dark;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
 }
+#app { min-height: 100dvh; }
+h1, h2, h3, p { overflow-wrap: anywhere; }
+code, pre { font-family: ui-monospace, Consolas, monospace; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }

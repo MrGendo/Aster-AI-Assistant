@@ -23,7 +23,7 @@ def status() -> dict:
             "paused": gateway.is_paused(conn),
             "provider_ready": model["has_key"],
             "provider": model,
-            "self_improve_enabled": os.getenv("ASTER_ENABLE_SELF_IMPROVE") == "1",
+            "self_improve_enabled": False,
             "auto_install_enabled": os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
             "enabledCapabilities": enabled,
         }

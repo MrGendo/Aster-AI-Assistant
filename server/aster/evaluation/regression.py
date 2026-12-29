@@ -18,42 +18,43 @@ async def run_eval(conn, capability: str = "*") -> dict:
     from ..orchestrator import core as orch
     from ..runtime import registry, runner
 
-    rows = conn.execute("SELECT * FROM eval_cases WHERE enabled=1 AND capability IN ('*',?) ORDER BY id",
-                        (capability,)).fetchall()
+    rows = conn.execute(
+        "SELECT * FROM eval_cases WHERE enabled=1 AND capability IN (?,'*') ORDER BY id",
+        (capability,)).fetchall()
     if not rows:
         return {"ok": False, "error": "没有启用的用例", "capability": capability}
     results, items = {}, []
     for row in rows:
+        key = str(row["id"])
         tid = await asyncio.to_thread(orch.create_task, conn, row["goal"])
         await orch.execute(tid)
         task = conn.execute("SELECT status,result_summary,error FROM tasks WHERE id=?", (tid,)).fetchone()
-        text = task["result_summary"] or task["error"] or ""
-        # 用例名允许重复，评分、持久化均按主键关联，缺少评分保留未知。
-        key = str(row["id"])
+        summary = task["result_summary"] or task["error"] or ""
         results[key] = {"name": row["name"], "task_id": tid, "status": task["status"],
-                        "summary": text[:120], "graded": None, "passed": task["status"] == "completed"}
-        if task["status"] == "completed":
-            items.append({"name": key, "output": text, "criteria": row["expect"] or DEFAULT_EXPECT})
-    gcap = registry.get_active(conn, "replay_grade")
-    quality = "未运行"
-    if gcap and items:
-        grade = await asyncio.to_thread(runner.run_capability, gcap, None, None, {"items": items}, timeout_s=600)
-        if grade.ok:
-            for item in grade.output.get("detail", []):
-                target = results.get(str(item.get("name")))
-                if target and type(item.get("pass")) is bool:
-                    target.update(graded=item["pass"], reason=item.get("reason", ""))
-                    target["passed"] = target["passed"] and item["pass"]
-            known = [t["graded"] for t in results.values() if t["graded"] is not None]
-            if known:
-                quality = f"{sum(known)}/{len(known)}"
+                        "passed": task["status"] == "completed", "summary": summary[:120], "graded": None}
+        if results[key]["passed"]:
+            items.append({"name": key, "output": summary[:800], "criteria": row["expect"] or DEFAULT_EXPECT})
+    # 评分工人按用例编号回传。名称可以相同，执行完成也可能没通过质量评审。
+    from ..providers import router as provider
+    grade_cap = registry.get_active(conn, "replay_grade")
+    if grade_cap and items and provider.available():
+        report = await asyncio.to_thread(runner.run_capability, grade_cap, None, None, {"items": items}, timeout_s=600)
+        grades = {d["name"]: d for d in report.output.get("detail", [])} if report.ok else {}
+        for item in items:
+            result = results[item["name"]]
+            grade = grades.get(item["name"], {})
+            result["graded"] = grade.get("pass") is True
+            result["passed"] = result["graded"]
+            result["reason"] = grade.get("reason") or report.error or "缺少有效评分"
     with tx(conn):
         for key, result in results.items():
             conn.execute("UPDATE eval_cases SET last_result_json=?,finished_at=? WHERE id=?",
                          (json.dumps(result, ensure_ascii=False), int(time.time()), int(key)))
-    ok_n = sum(t["passed"] for t in results.values())
+    passed = sum(v["passed"] for v in results.values())
+    graded = [v["graded"] for v in results.values() if v["graded"] is not None]
     return {"ok": True, "capability": capability, "ran": len(results),
-            "pass_rate": f"{ok_n}/{len(results)}", "quality_pass_rate": quality, "detail": results}
+            "pass_rate": f"{passed}/{len(results)}",
+            "quality_pass_rate": f"{sum(graded)}/{len(graded)}" if graded else "未运行", "detail": results}
 
 
 def regression_ok(conn, capability: str) -> tuple[bool, str]:

@@ -54,17 +54,17 @@ def main() -> int:
     # 注意：promptfoo 退出码带测试结果语义（有断言失败即非0），
     # 不能当执行失败——只要结果文件产出就算成功，评分细节以文件为准
     if not Path(out_path).exists():
-        print(json.dumps({"error": f"promptfoo 未产出结果（退出码 {proc.returncode}）"},
-                         ensure_ascii=False))
+        print(json.dumps({"error": f"评分未产出结果（退出码 {proc.returncode}）"}, ensure_ascii=False))
         return 2
 
     d = json.loads(Path(out_path).read_text())
     results = []
     for i, r in enumerate(d.get("results", {}).get("results", [])):
+        i = r.get("testIdx", i)
         a = r.get("gradingResult") or {}
         reason = ((a.get("componentResults") or [{}])[0].get("reason") or "")[:150]
         results.append({"name": items[i].get("name", f"item{i}"),
-                        "pass": bool(a.get("pass")), "reason": reason})
+                        "pass": a.get("pass") is True, "reason": reason})
     os.unlink(out_path)
     ok_n = sum(1 for x in results if x["pass"])
     print(json.dumps({"quality_pass_rate": f"{ok_n}/{len(results)}", "detail": results},

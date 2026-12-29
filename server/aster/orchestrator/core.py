@@ -1,15 +1,16 @@
-"""主板负责意图、任务生命周期与交付。多步计划由 execution 模块调度。"""
+"""意图路由、任务状态与交付。多步协作见 execution，能力执行统一经过 runner。"""
 import asyncio
 import json
 import re
 import sqlite3
-import threading
 import time
+from threading import Lock
+from contextlib import closing
 
 from .. import tsm
 from ..db import connect, tx
-from ..gateway import core as gateway
 # planner 延迟导入（避免与 core 循环依赖）
+from ..gateway import core as gateway
 from ..log import get_logger
 from ..memory import service as memory_svc
 from ..providers import router as provider
@@ -17,7 +18,17 @@ from ..runtime import registry, runner
 
 log = get_logger("orchestrator")
 
-GITHUB_RE = re.compile(r"https?://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/?", re.IGNORECASE)
+GITHUB_RE = re.compile(r"https?://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?", re.IGNORECASE)
+
+
+def repo_urls(goal: str) -> list[str]:
+    links = {}
+    for match in GITHUB_RE.finditer(goal):
+        url = match[0].rstrip("/.").removesuffix(".git")
+        url = "https://github.com/" + url.split("/", 3)[-1]
+        links.setdefault(url.casefold(), url)
+    return list(links.values())
+
 
 # 交付终检标准（P0 质量门）：只验对外产出内容的三类意图；确定性 L0 能力零成本不验
 DELIVERY_VERIFY = {
@@ -39,19 +50,17 @@ TEMPLATES = {
 }
 
 
-def classify(goal: str) -> str:
+def classify(goal: str, *, scheduled: bool = False) -> str:
     """意图分类：先用确定性规则（快且零成本），LLM 可用且规则未命中时再问模型"""
+    if re.match(r"^(帮我|请)?统计(一下)?(这段文本的|文本的)?(字数|字符数|行数|词频|文本)?[:：]", goal):
+        return "text_stats"
+    if re.match(r"^(平台改进|平台需求|改进 Aster)[:：]", goal):
+        return "self_improve"
     # 规划执行前缀绝对优先：显式多步协作不许被单能力规则劫持（实测教训）
     if goal.startswith("规划执行：") or goal.startswith("规划执行:"):
         return "planned"
-    if len(GITHUB_RE.findall(goal)) >= 2 and re.search(r"对比|比较|横评|分别分析", goal):
-        return "compare"
-    if re.match(r"^(?:帮我|请)?统计(?:一下)?.{0,12}[:：]", goal):
-        return "text_stats"
     # 复合目标连接词：单能力规则遇到它们让路给规划器（"全面调研"已归 deep_research 规则）
     COMPOSITE = bool(re.search(r"同时|然后|最后|并且|综合|分别", goal))
-    if GITHUB_RE.search(goal) and re.search(r"质量|评分", goal) and not COMPOSITE:
-        return "repo_quality"
     if re.match(r"^(记住|记一下)", goal):
         return "mem0_add"
     if re.match(r"^(回忆|你记得|查一下记忆)", goal):
@@ -66,7 +75,7 @@ def classify(goal: str) -> str:
             and re.search(r"\d+\s*(分钟|小时|秒)|每天|每隔", goal)
             and not GITHUB_RE.search(goal)):
         return "alarm"
-    if job_sched.looks_periodic(goal) and re.search(r"推送|日报|执行|跑|总结|调研|分析|抓取|任务|提醒", goal):
+    if not scheduled and job_sched.looks_periodic(goal) and re.search(r"推送|日报|执行|跑|总结|调研|分析|抓取|任务|提醒|比较|对比|统计", goal):
         return "schedule"
     # "去github找一个高星项目"：平台有联网调研与发现评估管线——不该落 chat 被否认（实测踩坑）
     if re.search(r"github", goal, re.IGNORECASE) and re.search(r"找|搜|查|推荐|高星|star", goal, re.IGNORECASE) \
@@ -80,6 +89,10 @@ def classify(goal: str) -> str:
         return "todo_add"
     if re.search(r"看看待办|待办列表|我的待办|列出待办", goal):
         return "todo_list"
+    if len(repo_urls(goal)) > 1:
+        return "repo_compare"
+    if GITHUB_RE.search(goal) and re.search(r"质量|评分", goal) and not COMPOSITE:
+        return "repo_quality"
     # 自动进化：显式要求平台自己去找/吸收开源项目补能力（task_gap 闭环）
     if re.search(r"自己进化|自主进化|自动进化|去找(一)?个.*项目|找个能做|集成(一)?个.{0,10}项目|吸收(一)?个", goal) \
             and not GITHUB_RE.search(goal):
@@ -100,7 +113,7 @@ def classify(goal: str) -> str:
     # 报告意图优先于热点：含"报告"的热点素材应产报告而非日报（实测路由教训）
     if re.search(r"(调研|生成|输出|写).{0,6}报告|报告[:：]", goal) and not GITHUB_RE.search(goal):
         return "report"
-    if re.search(r"热点日报|热点[:：]|日报[:：]", goal) or (re.search(r"热点|日报", goal) and len(goal) > 12):
+    if re.search(r"日报|热点", goal) and (len(goal) > 12 or "日报" in goal or scheduled):
         return "hot_news"
     if re.search(r"统计|字数|行数|词频", goal) and len(goal) < 60:
         return "text_stats"
@@ -158,142 +171,185 @@ def create_task_with_intent(conn: sqlite3.Connection, goal: str, intent: str,
 
 
 def request_cancel(conn: sqlite3.Connection, task_id: int) -> bool:
-    """未启动和待审批没有工人在跑，其余状态只登记请求，停稳后再改终态。"""
+    """无执行器的状态即时取消。已开始的任务先发信号，待进程停止再落终态。"""
+    now = int(time.time())
     with tx(conn):
         cur = conn.execute(
-            "UPDATE tasks SET cancel_requested=1, updated_at=?, "
-            "status=CASE WHEN status IN ('pending','awaiting_user') THEN 'cancelled' ELSE status END "
-            "WHERE id=? AND status IN ('pending','planning','executing','verifying','awaiting_user') "
-            "RETURNING status", (int(time.time()), task_id),
-        ).fetchone()
-        if cur and cur["status"] == tsm.CANCELLED:
-            _cancel_steps(conn, task_id)
-        return bool(cur)
+            "UPDATE tasks SET cancel_requested=1, updated_at=? WHERE id=? AND status IN "
+            "('pending','planning','executing','verifying','awaiting_user')", (now, task_id))
+        if not cur.rowcount:
+            return False
+        idle = conn.execute(
+            "UPDATE tasks SET status='cancelled',error=NULL WHERE id=? AND status IN ('pending','awaiting_user')",
+            (task_id,))
+        if idle.rowcount:
+            _close_open_steps(conn, task_id, "已取消")
+            gateway.invalidate(conn, task_id)
+    return True
 
 
-def _cancel_steps(conn, task_id):
-    gateway.invalidate(conn, task_id)
-    conn.execute("UPDATE task_steps SET status='cancelled', finished_at=? "
-                 "WHERE task_id=? AND status IN ('running','pending')", (int(time.time()), task_id))
-    conn.execute("UPDATE tasks SET error=NULL WHERE id=?", (task_id,))
+def _close_open_steps(conn, task_id, reason):
+    conn.execute("UPDATE task_steps SET status='skipped',error=?,finished_at=? "
+                 "WHERE task_id=? AND status IN ('pending','running')",
+                 (reason, int(time.time()), task_id))
 
 
-def recover_interrupted(conn) -> int:
-    """单进程服务冷启动时收口未完成记录，不自动重放可能已有副作用的步骤。"""
-    now = int(time.time())
-    error = "服务中断，执行结果未知。请检查已有产物和外部操作后再重试"
+def _cancel_requested(conn, task_id):
+    row = conn.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
+    return not row or bool(row[0])
+
+
+def _stop_requested(conn, task_id):
+    if _cancel_requested(conn, task_id):
+        _fail(conn, task_id, "已取消")
+        return True
+    reason = _budget_exceeded(conn, task_id)
+    if reason:
+        _fail(conn, task_id, reason)
+        return True
+    return False
+
+
+def _set_status(conn, task_id, nxt):
     with tx(conn):
-        rows = conn.execute(
-            "UPDATE tasks SET status=CASE WHEN cancel_requested=1 THEN 'cancelled' ELSE 'failed' END, "
-            "error=?, updated_at=? WHERE status IN ('pending','planning','executing','verifying') "
-            "RETURNING id,status", (error, now)).fetchall()
-        for row in rows:
-            gateway.invalidate(conn, row["id"])
-            conn.execute("UPDATE task_steps SET status=?, error=?, finished_at=? "
-                         "WHERE task_id=? AND status='running'", (row["status"], error, now, row["id"]))
-        conn.execute("UPDATE runs SET error=?,finished_at=? WHERE finished_at IS NULL", (error, now))
-        conn.execute("UPDATE tool_calls SET status='interrupted',finished_at=? "
-                     "WHERE status='running' AND finished_at IS NULL", (now,))
-    return len(rows)
-
-
-class _Cancelled(Exception):
-    """当前调用已停止，此后不再发起新步骤。"""
-
-
-def _checkpoint(conn, task_id):
-    if runner.cancelled(conn, task_id):
-        raise _Cancelled
-
-
-def _set_status(conn, task_id: int, nxt: str) -> None:
-    with tx(conn):
-        conn.execute("BEGIN IMMEDIATE")
-        _checkpoint(conn, task_id)
         row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
         tsm.transition(row["status"], nxt)
         conn.execute("UPDATE tasks SET status=?, updated_at=? WHERE id=?",
                      (nxt, int(time.time()), task_id))
 
 
-_running_tasks: set[int] = set()
-_running_lock = threading.Lock()
+def _await_approval(conn, task_id, reason):
+    with tx(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        if _cancel_requested(conn, task_id):
+            return _fail(conn, task_id, "已取消")
+        if conn.execute("SELECT 1 FROM tool_calls WHERE task_id=? AND status IN ('timeout','rejected') AND id=(SELECT max(id) FROM tool_calls WHERE task_id=?)",
+                        (task_id, task_id)).fetchone():
+            return _fail(conn, task_id, "执行已被拒绝或审批超时")
+        conn.execute("UPDATE tasks SET status='awaiting_user',error=?,updated_at=? WHERE id=?",
+                     (reason, int(time.time()), task_id))
+
+
+_running_tasks = set()
+_lock = Lock()
 
 
 def is_running(task_id: int) -> bool:
-    with _running_lock:
+    with _lock:
         return task_id in _running_tasks
 
 
 async def execute(task_id: int) -> None:
-    """定时器和 HTTP 分属不同线程。内存锁防重入，条件更新阻止迟到的重复投递。"""
-    with _running_lock:
+    with _lock:
         if task_id in _running_tasks:
             return
         _running_tasks.add(task_id)
     try:
         await _execute_locked(task_id)
+        with closing(connect()) as conn:
+            if gateway._get_setting(conn, "memory.distill", "0") == "1":
+                row = conn.execute("SELECT result_summary FROM tasks WHERE id=? AND status='completed' "
+                                   "AND intent NOT IN ('self_improve','platform','chat')", (task_id,)).fetchone()
+                if row:
+                    await asyncio.to_thread(_distill_memory, conn, task_id, row["result_summary"])
     finally:
-        with _running_lock:
+        with _lock:
             _running_tasks.discard(task_id)
 
 
 async def _execute_locked(task_id: int) -> None:
-    task = None
     conn = connect()
     try:
+        # 条件更新领取任务。晚到的后台回调不能重放已结束或仍待批准的任务。
         with tx(conn):
-            task = conn.execute(
-                "UPDATE tasks SET status='planning', updated_at=? WHERE id=? AND status='pending' "
-                "RETURNING *", (int(time.time()), task_id)).fetchone()
-        if not task:
+            claimed = conn.execute("UPDATE tasks SET status='planning',updated_at=? "
+                                   "WHERE id=? AND status='pending'", (int(time.time()), task_id))
+        if not claimed.rowcount or _stop_requested(conn, task_id):
             return
-        _checkpoint(conn, task_id)
-        if over := _budget_exceeded(conn, task_id):
-            return _fail(conn, task_id, over)
+        task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         intent = task["intent"]
-        if intent == "evolve" and not provider.available():
-            return _fail(conn, task_id, "自动进化需要先配置模型")
-        if intent in ("evolve", "self_improve"):
-            from ..evolution import autoevolve, selfimprove
-            flow = autoevolve if intent == "evolve" else selfimprove
-            flow.ensure_steps(conn, task_id)
-            await flow.run(conn, task_id, task["goal"])
+        if intent == "evolve":
+            from ..evolution import autoevolve
+            autoevolve.ensure_steps(conn, task_id)
+            await autoevolve.run(conn, task_id, task["goal"])
             return
-        if intent in ("planned", "compare"):
-            from .execution import execute_plan
-            await execute_plan(conn, task)
+        if intent in ("self_improve", "platform"):
+            from ..evolution import selfimprove
+            selfimprove.ensure_steps(conn, task_id)
+            await selfimprove.run(conn, task_id, task["goal"])
+            return
+        if intent in ("planned", "repo_compare"):
+            from .execution import run_plan
+            await run_plan(conn, task)
             return
 
-        if intent in ("chat", "report"):
-            if not provider.available():
-                return _fail(conn, task_id, "尚未配置模型。请设置模型环境变量后重启，或直接使用文本统计和仓库分析")
+        if intent in ("schedule", "alarm", "todo_add", "todo_list", "gap"):
+            return _fail(conn, task_id, "该请求需要通过对话入口确认，未执行任何操作")
+
+        # 报告型：GLM 按结构化模板生成报告并落盘 data/reports/（进程内伪能力）
+        if intent == "report":
             _set_status(conn, task_id, tsm.EXECUTING)
-            goal = task["goal"]
-            if intent == "chat":
-                context = memory_svc.context_injection(conn, goal)
-                answer, used = await asyncio.to_thread(
-                    provider.chat_with_usage, [{"role": "user", "content": goal}],
-                    system="你是 Aster。无法完成任务时明确说明，不伪装成功。\n" + context)
+            materials = re.sub(r"^(帮我|请)?(用|把|将|根据|基于)?(.{0,12}?)?(调研|生成|输出|写)(一份|一个)?(.{0,8}?)报告[:：，,\s]*", "", task["goal"]).strip() or task["goal"]
+            try:
+                md, used = await asyncio.to_thread(_make_report, task["goal"], materials)
                 _add_usage(conn, task_id, tokens=used)
+                if _stop_requested(conn, task_id):
+                    return
+                from ..config import DATA_DIR
+                rp = DATA_DIR / "reports"
+                rp.mkdir(exist_ok=True)
+                path = rp / f"report_task{task_id}_{int(time.time())}.md"
+                path.write_text(md, encoding="utf-8")
                 _set_status(conn, task_id, tsm.VERIFYING)
-                if not answer.strip():
-                    return _fail(conn, task_id, "模型返回为空")
-                return _finish(conn, task_id, answer)
-            md, used = await asyncio.to_thread(_make_report, goal, goal)
-            _add_usage(conn, task_id, tokens=used)
-            _set_status(conn, task_id, tsm.VERIFYING)
-            if len(md) <= 200:
-                return _fail(conn, task_id, "报告生成过短，未通过验证")
-            from ..config import DATA_DIR
-            rp = DATA_DIR / "reports"
-            rp.mkdir(exist_ok=True)
-            path = rp / f"report_task{task_id}_{time.time_ns()}.md"
-            path.write_text(md, encoding="utf-8")
-            return await _deliver_verified(conn, task, md[:1200], str(path), {"summary": md[:5000]})
+                if len(md) > 200:
+                    summary = f"{md[:1200]}\n\n（完整报告见下载件）"
+                    # 交付终检（P0 质量门）+ 质量报告落库（QA §B）
+                    verdict, reason = "未适用", ""
+                    if provider.available():
+                        gate = await asyncio.to_thread(
+                            _llm_verify, conn, task_id, DELIVERY_VERIFY["report"], task["goal"],
+                            {"summary": summary[:3000]})
+                        verdict = "通过" if gate.ok else "未通过"
+                        reason = "" if gate.ok else (gate.error or "质量存疑")
+                        summary += ("\n\n✓ 已通过独立评审（结论有据/来源可核验/无编造）" if gate.ok
+                                    else f"\n\n⚠ 交付终检未通过：{reason}（结果保留供人工核验）")
+                    _write_quality(conn, task_id, {"type": "report", "交付终检": verdict,
+                                                   "长度校验": True, "gate_reason": reason})
+                    _finish(conn, task_id, summary=summary, ref=str(path), partial=reason)
+                else:
+                    _fail(conn, task_id, "报告生成过短，未通过验证")
+            except Exception as e:
+                _fail(conn, task_id, f"报告生成失败：{e}")
+            return
 
+        # chat 型：无步骤，直接给交付（Phase 1 的对话即任务）
         if intent not in TEMPLATES:
-            return _fail(conn, task_id, "该请求需要通过对话入口处理，请检查任务类型")
+            _set_status(conn, task_id, tsm.EXECUTING)
+            if conn.execute("SELECT cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()[0]:
+                _fail(conn, task_id, "已取消")
+                return
+            goal = task["goal"]
+            injection = memory_svc.context_injection(conn, goal)
+            try:
+                if provider.available():
+                    answer, used = await asyncio.to_thread(provider.chat_with_usage,
+                        [{"role": "user", "content": goal}],
+                        system=("你是 Aster，一个务实、诚实的任务助手。"
+                                + ("无法完成任务时明确说明，不伪装成功。" )
+                                + (f"\n\n{injection}" if injection else "")),
+                    )
+                    _add_usage(conn, task_id, tokens=used)
+                else:
+                    return _fail(conn, task_id, "未配置模型，请配置后重试，或使用文本统计、公开仓库分析等本地工具")
+                # chat 的验证即"有非空回答"（轻量但语义完整：不验证不算成功）
+                _set_status(conn, task_id, tsm.VERIFYING)
+                if answer and answer.strip():
+                    _finish(conn, task_id, summary=answer)
+                else:
+                    _fail(conn, task_id, "模型返回为空，任务未通过验证")
+            except Exception as e:
+                _fail(conn, task_id, f"对话失败：{e}")
+            return
 
         # 能力型任务
         _set_status(conn, task_id, tsm.EXECUTING)
@@ -307,7 +363,8 @@ async def _execute_locked(task_id: int) -> None:
             return
 
         payload = await asyncio.to_thread(_build_payload, intent, task["goal"])
-        _checkpoint(conn, task_id)
+        if _stop_requested(conn, task_id):
+            return
         # 没有条目 → 尝试用 news_fetch 抓取（两能力串联的最小协作：抓原料→筛选排序）
         # 用户消息里的方向词（如"ai agent方向的"）作为抓取检索词
         if payload.get("_empty"):
@@ -359,72 +416,52 @@ async def _execute_locked(task_id: int) -> None:
             # 深度调研自带多轮检索+写作，普通能力 5 分钟上限对它不够
             timeout_s=900 if intent == "deep_research" else 300,
         )
-        _checkpoint(conn, task_id)
+        if _stop_requested(conn, task_id):
+            return
+        verified = result.ok and _verify(intent, result.output)
+        error = result.error or ("" if verified else "结果未通过结构校验，请检查能力输出")
         with tx(conn):
-            status = "pending" if result.pending_approval else "done" if result.ok else "failed"
-            conn.execute("UPDATE task_steps SET status=?, output_ref=?, error=?, finished_at=? WHERE id=?",
-                         (status, result.output_path or None, result.error or None,
-                          None if result.pending_approval else int(time.time()), step["id"]))
+            conn.execute(
+                "UPDATE task_steps SET status=?,output_ref=?,error=?,finished_at=? WHERE id=?",
+                ("pending" if result.pending_approval else "done" if verified else "failed",
+                 result.output_path or None, error or None,
+                 None if result.pending_approval else int(time.time()), step["id"]))
         if result.pending_approval:
-            return wait_for_approval(conn, task_id, result.error)
-        if not result.ok:
-            return _fail(conn, task_id, result.error)
+            return _await_approval(conn, task_id, error)
+        if not verified:
+            return _fail(conn, task_id, error)
+        cost = result.output.get("costs")
+        if type(cost) in (int, float) and cost > 0:
+            _add_usage(conn, task_id, usd=cost)
+        if _stop_requested(conn, task_id):
+            return
         if intent == "hot_news" and provider.available():
             result.output = await _prefetch_pages(conn, task_id, result.output)
-            _checkpoint(conn, task_id)
+            if _stop_requested(conn, task_id):
+                return
             result.output = await asyncio.to_thread(_enrich_hot_news, result.output, result.output_path)
         _set_status(conn, task_id, tsm.VERIFYING)
-        if isinstance(result.output.get("costs"), (int, float)):
-            _add_usage(conn, task_id, usd=float(result.output["costs"]))
-        if not _verify(intent, result.output):
-            _write_quality(conn, task_id, {"type": "capability", "结构校验": False})
-            return _fail(conn, task_id, "结果未通过结构校验，请检查步骤输出")
-        ref = result.output.get("report_path") if intent == "deep_research" else result.output_path
-        await _deliver_verified(conn, task, _deliver(intent, result.output), ref, result.output)
-    except _Cancelled:
-        _fail(conn, task_id, "已取消")
+        summary = _deliver(intent, result.output)
+        sources = result.output.get("sources") or []
+        verdict, reason = "未适用", ""
+        if intent in DELIVERY_VERIFY:
+            if provider.available():
+                gate = await asyncio.to_thread(_llm_verify, conn, task_id, DELIVERY_VERIFY[intent],
+                                               task["goal"], {"summary": summary[:3000], "sources": sources})
+                verdict = "通过" if gate.ok else "未通过"
+                reason = "" if gate.ok else gate.error
+            else:
+                verdict = "未执行"
+                reason = "未配置模型，仅提供原始结果，未经模型复核"
+        ref = result.output["report_path"] if intent == "deep_research" else result.output_path
+        _write_quality(conn, task_id, {"type": "capability", "结构校验": True, "交付终检": verdict,
+                                       "evidence_sources": len(sources), "gate_reason": reason})
+        _finish(conn, task_id, summary=summary, ref=ref, partial=reason)
     except Exception as exc:
-        log.error("任务 %s 执行异常 %s", task_id, type(exc).__name__)
-        _fail(conn, task_id, str(exc) if isinstance(exc, (ValueError, RuntimeError))
-              else f"执行失败（{type(exc).__name__}），请检查输入与能力配置")
+        log.error("任务 %s 执行异常（%s）", task_id, type(exc).__name__)
+        _fail(conn, task_id, f"任务执行异常（{type(exc).__name__}），请检查输入、模型与能力配置")
     finally:
         conn.close()
-        if task:
-            await asyncio.to_thread(_optional_memory, task_id)
-
-
-def wait_for_approval(conn, task_id, reason):
-    with tx(conn):
-        conn.execute("BEGIN IMMEDIATE")
-        _checkpoint(conn, task_id)
-        # 审批可能在同批其他工人完成前已被拒绝。
-        denied = not conn.execute("SELECT 1 FROM tool_calls WHERE task_id=? "
-                                  "AND status IN ('pending','approved')", (task_id,)).fetchone()
-        if denied:
-            gateway.invalidate(conn, task_id)
-        conn.execute("UPDATE tasks SET status=?, error=?, updated_at=? WHERE id=?",
-                     (tsm.FAILED if denied else tsm.AWAITING_USER,
-                      "审批被拒绝或超时" if denied else reason, int(time.time()), task_id))
-
-
-async def _deliver_verified(conn, task, summary, ref, output):
-    tid, intent = task["id"], task["intent"]
-    criteria = DELIVERY_VERIFY.get(intent)
-    quality = {"type": intent, "结构校验": True, "交付终检": "未适用",
-               "evidence_sources": len(output.get("sources") or [])}
-    if criteria:
-        reason = _budget_exceeded(conn, tid)
-        if not reason and provider.available():
-            gate = await asyncio.to_thread(_llm_verify, conn, tid, criteria, task["goal"], output)
-            reason = "" if gate.ok else gate.error or "评审未通过"
-        elif not reason:
-            reason = "模型未配置，已保留原始结果供人工核验"
-        quality.update({"交付终检": "未通过" if reason else "通过", "gate_reason": reason})
-        if reason:
-            summary += f"\n\n交付终检未通过：{reason}"
-    _checkpoint(conn, tid)
-    _write_quality(conn, tid, quality)
-    _finish(conn, tid, summary, ref, partial=quality["交付终检"] == "未通过")
 
 
 def _write_quality(conn: sqlite3.Connection, task_id: int, report: dict) -> None:
@@ -534,6 +571,8 @@ def _eval_run_if(cond: str, outs: dict) -> bool | None:
     val = outs.get(n, {}).get(key)
     sval = (json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list))
             else str(val))
+    if val is None:
+        return False
     if not op:
         return bool(val) and sval not in ("None", "（上游输出缺失）")
     lit = lit.strip().strip("'\"")
@@ -576,9 +615,9 @@ def _budget_exceeded(conn: sqlite3.Connection, task_id: int) -> str | None:
     if not row:
         return None
     max_tok, max_usd = _budgets(conn)
-    if row["tokens_used"] >= max_tok:
+    if row["tokens_used"] > max_tok:
         return f"预算熔断：本任务已用 {row['tokens_used']} tokens（上限 {max_tok}）"
-    if row["cost_usd"] >= max_usd:
+    if row["cost_usd"] > max_usd:
         return f"预算熔断：本任务已耗 ${row['cost_usd']:.2f}（上限 ${max_usd:.2f}）"
     return None
 
@@ -595,7 +634,9 @@ def _llm_task(conn: sqlite3.Connection, task_id: int, payload: dict) -> "runner.
             system=str(payload.get("prompt") or "整理要点，输出简洁中文"),
         )
         _add_usage(conn, task_id, tokens=used)
-        return RunResult(bool(ans.strip()), 0, {"text": ans.strip()})
+        if not ans.strip():
+            return RunResult(False, 2, {}, "模型没有返回文本")
+        return RunResult(True, 0, {"text": ans.strip()})
     except Exception as e:
         return RunResult(False, 0, {}, f"文本加工失败：{e}")
 
@@ -622,18 +663,15 @@ def _llm_verify(conn: sqlite3.Connection, task_id: int, criteria: str,
 
 
 def _build_payload(intent: str, goal: str) -> dict:
-    if intent in ("repo_analysis", "repo_quality"):
-        match = GITHUB_RE.search(goal)
-        if not match:
-            raise ValueError("请提供完整的 GitHub 仓库链接")
-        return {"repo_url": match.group(0).rstrip("/")}
+    if intent == "repo_analysis":
+        return {"repo_url": next(iter(repo_urls(goal)), "")}
     if intent == "hot_news":
+        material = re.match(r"^[^：:\n]{0,60}日报[：:]\s*(.+)", goal, re.S)
+        if material:
+            titles = [t.strip() for t in re.split(r"[；;\n]+", material[1]) if t.strip()]
+            return {"topic": "热点", "items": [{"title": title} for title in titles]}
         # 用 LLM 把用户粘贴的热点文本结构化为条目；没有可提取内容则如实失败（不编新闻）
         body = re.sub(r"^.{0,40}?[:：]", "", goal, count=1).strip() or goal
-        if body != goal:
-            titles = [t.strip() for t in re.split(r"[；;\n]+", body) if t.strip()]
-            if titles:
-                return {"topic": "热点", "top_n": 5, "items": [{"title": t} for t in titles]}
         if provider.available():
             try:
                 raw = provider.chat(
@@ -649,12 +687,8 @@ def _build_payload(intent: str, goal: str) -> dict:
                 log.warning("热点条目结构化失败: %s", e)
         return {"_empty": True}  # 标记无条目：由执行层给出诚实失败说明
     if intent == "text_stats":
-        if match := re.match(r"^(?:帮我|请)?(?:统计|分析|字数|行数|词频).{0,25}?[:：]\s*(.*)$", goal, re.S):
-            if not match[1].strip():
-                raise ValueError("请在冒号后提供要统计的文本")
-            return {"text": match[1]}
         # 去掉指令词，取余下文本为对象
-        text = re.sub(r"^(帮我|请)?(统计|分析)?(一下)?(这段文本|这段话|文本|字数|行数|词频)?[:：，,\s]*", "", goal).strip()
+        text = re.sub(r"^(帮我|请)?(统计|分析)?(一下)?(这段文本的?|这段话的?|文本的?)?(字符数|字数|行数|词频)?[:：，,\s]*", "", goal).strip()
         return {"text": text or goal}
     if intent == "mem0_add":
         return {"action": "add", "text": re.sub(r"^(记住|记一下)[:：，,\s]*", "", goal)}
@@ -666,11 +700,10 @@ def _build_payload(intent: str, goal: str) -> dict:
     if intent == "mem0_search":
         return {"action": "search",
                 "query": re.sub(r"^(回忆|你记得|查一下记忆)(一下)?[:：，,\s]*", "", goal)}
+    if intent == "repo_quality":
+        return {"repo_url": next(iter(repo_urls(goal)), "")}
     if intent == "browser":
-        match = re.search(r"https?://[^\s，。；]+", goal)
-        if not match:
-            raise ValueError("请提供要浏览的网页链接")
-        url = match.group(0)
+        url = re.search(r"https?://\S+", goal).group(0)
         instruction = re.sub(r"https?://\S+", "", goal)
         instruction = re.sub(r"^(帮我|请)?(用浏览器)?(浏览|打开|看看)(这个)?(网页)?", "",
                              instruction).strip("，,。:： ")
@@ -681,29 +714,29 @@ def _build_payload(intent: str, goal: str) -> dict:
 def _verify(intent: str, output: dict) -> bool:
     """轻量结构校验：旗舰能力要求证据分级的两侧字段都存在"""
     if intent == "repo_analysis":
-        return bool(output.get("verified") and output.get("inferred"))
+        return isinstance(output.get("verified"), dict) and isinstance(output.get("inferred"), dict)
     if intent == "text_stats":
         return type(output.get("chars")) is int and output["chars"] >= 0
-    if intent == "web_fetch":
-        return any(p.get("ok") and p.get("text") for p in output.get("pages", []))
-    if intent == "news_fetch":
-        return bool(output.get("items"))
-    if intent == "repo_compare":
-        return bool(output.get("summary")) and len(output.get("sources", [])) >= 2
     if intent == "hot_news":
         return bool(output.get("digest_markdown") and output.get("top_items"))
     if intent in ("mem0_add", "mem0_search"):
         return "added" in output or "results" in output
     if intent == "repo_quality":
-        # Scorecard 未收录（404）也是合格的诚实产出——error 字段本身就是结果
-        return "score" in output or "error" in output
+        return type(output.get("score")) in (int, float)
     if intent == "browser":
         return isinstance(output.get("result"), str) and bool(output["result"].strip())
     if intent == "deep_research":
         # 报告文件与引用来源是证据底线：缺来源的报告无法核验，不算通过
-        from ..runtime.artifacts import artifact_path
-        return bool(artifact_path(output.get("report_path"))) and bool(output.get("sources"))
-    return not output.get("error")
+        from ..runtime.artifacts import artifact
+        try:
+            return bool(output.get("sources")) and artifact(output["report_path"]).is_file()
+        except (OSError, KeyError, TypeError):
+            return False
+    if intent == "repo_compare":
+        return bool(output.get("summary") and output.get("repositories"))
+    if intent == "web_fetch":
+        return any(p.get("ok") for p in output.get("pages", []))
+    return True
 
 
 def _deliver(intent: str, output: dict) -> str:
@@ -756,41 +789,28 @@ def _deliver(intent: str, output: dict) -> str:
     return str(output)[:500]
 
 
-def _finish(conn, task_id: int, summary: str, ref: str = "", partial: bool = False) -> None:
-    """终态和交付在同一事务提交，防止 SSE 先读到 completed 空结果。"""
+def _finish(conn, task_id: int, summary: str, ref: str = "", partial: str = "") -> None:
+    """终态和结果必须原子可见，避免 SSE 收到完成后仍拿不到产物。"""
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
-        _checkpoint(conn, task_id)
-        over = _budget_exceeded(conn, task_id)
-        status = tsm.PARTIAL if partial or over else tsm.COMPLETED
-        row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
-        tsm.transition(row["status"], status)
-        conn.execute("UPDATE tasks SET status=?,result_summary=?,result_ref=?,error=?,updated_at=? WHERE id=?",
-                     (status, summary, ref or None, over, int(time.time()), task_id))
-
-
-def _optional_memory(task_id):
-    conn = connect()
-    try:
-        if gateway._get_setting(conn, "memory.distill") != "1":
+        if _stop_requested(conn, task_id):
             return
-        row = conn.execute("SELECT result_summary FROM tasks WHERE id=? AND status='completed'",
-                           (task_id,)).fetchone()
-        if row and not _budget_exceeded(conn, task_id) and provider.available():
-            _distill_memory(conn, task_id, row["result_summary"])
-    finally:
-        conn.close()
+        status = tsm.PARTIAL if partial else tsm.COMPLETED
+        tsm.transition(conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()[0], status)
+        _close_open_steps(conn, task_id, "未执行")
+        conn.execute("UPDATE tasks SET status=?,result_summary=?,result_ref=?,error=?,updated_at=? WHERE id=?",
+                     (status, summary, ref or None, partial or None, int(time.time()), task_id))
 
 
 def _distill_memory(conn: sqlite3.Connection, task_id: int, summary: str) -> None:
     """P1 记忆蒸馏：任务结论回流 mem0（"跑过即学会"，此前结论只躺在任务库）。
-    仅任务型（chat 不蒸）、可经 memory.distill=0 关闭；任何失败静默降级不影响交付。"""
+    仅任务型（chat 不蒸）、由 memory.distill=1 启用；任何失败静默降级不影响交付。"""
     try:
         row = conn.execute("SELECT intent, goal FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row or row["intent"] == "chat" or not summary or len(summary) < 30:
             return
         s = conn.execute("SELECT value FROM settings WHERE key='memory.distill'").fetchone()
-        if s and s["value"] == "0":
+        if not s or s["value"] != "1":
             return
         cap = registry.get_active(conn, "mem0_memory")
         if not cap:
@@ -814,17 +834,14 @@ def _distill_memory(conn: sqlite3.Connection, task_id: int, summary: str) -> Non
 
 def _fail(conn, task_id: int, error: str) -> None:
     with tx(conn):
-        conn.execute("BEGIN IMMEDIATE")
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT status,cancel_requested FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row or row["status"] in tsm.TERMINAL:
             return
-        status = tsm.CANCELLED if row["cancel_requested"] else tsm.FAILED
-        if status == tsm.CANCELLED:
-            _cancel_steps(conn, task_id)
-            error = None
-        else:
-            gateway.invalidate(conn, task_id)
-            conn.execute("UPDATE task_steps SET status='failed',error=?,finished_at=? "
-                         "WHERE task_id=? AND status='running'", (error, int(time.time()), task_id))
+        cancelled = bool(row["cancel_requested"])
+        _close_open_steps(conn, task_id, "已取消" if cancelled else "执行已停止")
+        gateway.invalidate(conn, task_id)
         conn.execute("UPDATE tasks SET status=?, error=?, updated_at=? WHERE id=?",
-                     (status, error, int(time.time()), task_id))
+                     (tsm.CANCELLED if cancelled else tsm.FAILED, None if cancelled else error,
+                      int(time.time()), task_id))

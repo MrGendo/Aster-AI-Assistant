@@ -1,6 +1,5 @@
 # 单一入口：消息先进分类——任务型建任务（走原执行链），对话型挂会话线程
 import json
-import os
 import re
 import time
 
@@ -65,7 +64,8 @@ def _todo_list() -> str:
 
 @router.post("/chat")
 def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
-    message = body["message"].strip() if isinstance(body.get("message"), str) else ""
+    message = body.get("message")
+    message = message.strip() if isinstance(message, str) else ""
     conversation_id = body.get("conversation_id")
     if conversation_id is not None and (type(conversation_id) is not int or not 0 < conversation_id < 2**63):
         return {"type": "error", "error": "会话编号无效"}
@@ -97,24 +97,13 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         label = "闹钟已设" if kind == "alarm" else "定时任务已建"
         return {"type": "todo", "reply": f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）"}
     if intent != "chat":
-        if intent == "platform" and os.getenv("ASTER_ENABLE_SELF_IMPROVE") != "1":
-            return {"type": "error", "error": "平台自改默认关闭，未修改代码。请先查看自改的运行条件"}
-        intent = {"platform": "self_improve", "gap": "evolve"}.get(intent, intent)
+        # 一次分类即确定入口，缺口检索留给后台进化任务，避免重复模型调用。
+        intent = {"gap": "evolve", "platform": "self_improve"}.get(intent, intent)
         conn = connect()
         try:
-            # 复用首次分类结果，避免二次调用模型造成路由漂移和重复计费。
             cid = chat_svc.get_or_create(conn, conversation_id)
             task_id = orchestrator.create_task_with_intent(conn, message, intent)
-            now = int(time.time())
-            with tx(conn):
-                conn.execute("UPDATE conversations SET title=? WHERE id=? AND title='对话'",
-                             (message[:24], cid))
-                conn.executemany("INSERT INTO messages(conversation_id,role,content,created_at) "
-                                 "VALUES(?,?,?,?)",
-                                 [(cid, "user", message, now), (cid, "task", str(task_id), now)])
-                if intent == "self_improve":
-                    conn.execute("INSERT INTO todos(content,priority,source,created_at) "
-                                 "VALUES(?,'B','agent',?)", (f"[平台需求] {message[:180]}", now))
+            chat_svc.record_task(conn, cid, message, task_id)
         finally:
             conn.close()
         bg.add_task(_run, task_id)
@@ -169,13 +158,9 @@ def chat_latest() -> dict:
     """恢复最近会话（首页加载时续聊；无会话返回 null）"""
     conn = connect()
     try:
-        row = conn.execute("SELECT id FROM conversations ORDER BY id DESC LIMIT 1").fetchone()
-        if not row:
-            return {"conversation_id": None, "messages": []}
-        msgs = [dict(m) for m in conn.execute(
-            "SELECT role, content FROM messages WHERE conversation_id=? "
-            "ORDER BY id DESC LIMIT 30", (row["id"],)).fetchall()][::-1]
-        return {"conversation_id": row["id"], "messages": msgs}
+        active = chat_svc.list_conversations(conn, 1)
+        cid = active[0]["id"] if active else None
+        return {"conversation_id": cid, "messages": chat_svc.thread(conn, cid, limit=30) if cid else []}
     finally:
         conn.close()
 

@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 # 报告落盘目录（与服务端 report 伪能力同一位置，走既有下载链路）
-REPORTS_DIR = Path(os.environ.get("ASTER_DATA_DIR", Path(__file__).resolve().parents[2] / "data")) / "reports"
+REPORTS_DIR = Path(os.getenv("ASTER_DATA_DIR", Path(__file__).resolve().parents[2] / "data")) / "reports"
 
 
 def main() -> int:
@@ -31,6 +31,7 @@ def main() -> int:
     report_type = p.get("report_type") or "research_report"
     max_words = min(int(p.get("max_words", 1500)), 3000)
 
+    # 模型凭证和端点由执行器按需传入
     os.environ["NO_PROXY"] = os.environ["no_proxy"] = "localhost,127.0.0.1,open.bigmodel.cn,hf-mirror.com"
     os.environ.update({
         "FAST_LLM": "anthropic:" + os.environ["ASTER_MODEL"],

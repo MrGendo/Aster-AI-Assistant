@@ -5,21 +5,21 @@ import time
 
 from ..db import tx
 
-# 内置能力遵循 PRD §6.4 的统一描述。
+# 内置能力描述同时用作规划器的输入契约
 BUILTIN = [
     {
-        "name": "repo_compare",
-        "kind": "tool",
-        "risk_level": "L0",
-        "entry": "repo_compare/run.py",
-        "descriptor": {
-            "name": "仓库横向比较",
-            "purpose": "按仓库事实比较依赖、测试、许可和维护线索，提供初筛建议",
-            "input": "repos 数组，每项含 url 与 repo_analysis 输出 report",
-            "output": "summary、sources、repositories",
-            "cost": "纯本地计算",
-            "limits": "2 至 4 个仓库，未实际运行项目",
-        },
+        "name": "repo_compare", "kind": "tool", "risk_level": "L0", "entry": "repo_compare/run.py",
+        "descriptor": {"name": "多仓证据对比", "purpose": "比较 2 至 5 个公开仓库的静态证据",
+                       "input": "repositories 数组，元素含 url 和 report（完整 repo_analysis 结果）",
+                       "output": "Markdown summary、repositories、missing 与 sources",
+                       "cost": "纯本地", "limits": "不运行候选代码，不判断许可适用性"},
+    },
+    {
+        "name": "hot_news_digest", "kind": "tool", "risk_level": "L0", "entry": "hot_news_digest/run.py",
+        "descriptor": {"name": "热点日报", "purpose": "按规范化标题或相同链接去重，热度按时间衰减",
+                       "input": "items（含 title 的对象数组），可选 topic、top_n",
+                       "output": "digest_markdown、top_items", "cost": "纯本地",
+                       "limits": "最多 200 条，不合并仅语义相似的标题"},
     },
     {
         "name": "repo_analysis",
@@ -157,22 +157,7 @@ BUILTIN = [
         },
     },
     {
-        "name": "hot_news_digest",
-        "kind": "tool",
-        "risk_level": "L0",
-        "entry": "hot_news_digest/run.py",
-        "descriptor": {
-            "name": "热点日报",
-            "purpose": "对给定条目按标题和链接去重，按热度及时效排序",
-            "input": "items（含 title 的数组），可选 topic、top_n",
-            "output": "top_items、digest_markdown、removed_duplicates",
-            "cost": "纯本地计算",
-            "limits": "至多 100 条，不判断新闻真伪",
-        },
-    },
-    {
-        "name": "news_fetch",
-        "kind": "tool",
+        "name": "news_fetch",        "kind": "tool",
         "risk_level": "L0",
         "entry": "news_fetch/run.py",
         "descriptor": {
@@ -192,11 +177,11 @@ def ensure_builtin(conn: sqlite3.Connection) -> None:
     """启动时登记/刷新内置能力；内置能力默认 active（自研、白名单内、已随代码评审）"""
     now = int(time.time())
     for cap in BUILTIN:
-        row = conn.execute("SELECT id, source FROM capabilities WHERE name=?", (cap["name"],)).fetchone()
+        row = conn.execute("SELECT id,source FROM capabilities WHERE name=?", (cap["name"],)).fetchone()
         with tx(conn):
-            if row and row["source"] != "builtin":
-                continue  # 旧安装可能已接入同名适配器，不能覆盖其入口与来源
             if row:
+                if row["source"] != "builtin":
+                    continue
                 conn.execute(
                     "UPDATE capabilities SET descriptor_json=?, entry=?, updated_at=? WHERE id=?",
                     (json.dumps(cap["descriptor"], ensure_ascii=False), cap["entry"], now, row["id"]),

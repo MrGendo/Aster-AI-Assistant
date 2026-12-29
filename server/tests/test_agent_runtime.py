@@ -11,7 +11,7 @@ from aster.chat import service as chat
 from aster.db import connect, migrate
 from aster.gateway import core as gateway
 from aster.orchestrator import core, planner
-from aster.runtime import registry, runner
+from aster.runtime import artifacts, registry, runner
 
 
 def submit(client, message):
@@ -33,7 +33,7 @@ def test_local_worker_and_delivery(client):
     events = client.get(f"/api/tasks/{tid}/events").text
     assert "字符 2" in events and events.endswith("data: [DONE]\n\n")
     history = client.get("/api/chat/latest").json()
-    assert history["messages"][-1] == {"role": "task", "content": str(tid)}
+    assert history["messages"][-1] == {"role": "task", "id": tid}
     with closing(connect()) as conn:
         assert "字符 2" in chat.history(conn, history["conversation_id"])[-1]["content"]
     asyncio.run(core.execute(tid))
@@ -45,7 +45,7 @@ def test_fresh_install_no_false_success(client):
     assert task["status"] == "partial"
     assert task["result_detail"]["removed_duplicates"] == 1
     assert len(task["result_detail"]["top_items"]) == 2
-    assert "模型未配置" in task["result_summary"]
+    assert "未配置模型" in task["error"]
     assert len(client.get("/api/eval/cases").json()) == 3
     for goal in ("规划执行：整理要点", "你好", "生成报告：本周会议"):
         tid = client.post("/api/tasks", json={"goal": goal}).json()["id"]
@@ -63,12 +63,12 @@ def test_origin_and_artifact_boundaries(client, tmp_path):
     task = submit(client, "统计字数：甲乙")
     outside = tmp_path / "other.json"
     outside.write_text('{"unrelated":1}')
-    link = runner.RUNS_DIR / "outside.json"
+    link = artifacts.RUNS_DIR / "outside.json"
     link.symlink_to(outside)
     with closing(connect()) as conn, conn:
         conn.execute("UPDATE tasks SET result_ref=?", (str(link),))
         conn.execute("UPDATE task_steps SET output_ref=?", (str(outside),))
-    assert client.get(f"/api/tasks/{task['id']}/file").status_code == 404
+    assert client.get(f"/api/tasks/{task['id']}/file").status_code == 403
     assert "result_detail" not in client.get(f"/api/tasks/{task['id']}").json()
     assert "unrelated" not in client.get(f"/api/steps/{task['steps'][0]['id']}/io").json()["output"]
 
@@ -113,7 +113,7 @@ def test_false_review_is_partial_not_a_verdict_as_answer(client, monkeypatch):
          "on_fail": "skip"},
     ], lambda *a, **k: ('{"pass":"false","reason":"材料不完整"}', 1))
     assert task["status"] == "partial" and "字符 2" in task["result_summary"]
-    assert "材料不完整" in task["result_summary"]
+    assert "材料不完整" in task["error"]
     assert not json.loads(task["quality_json"])["reviews"][0]["pass"]
 
 
@@ -255,4 +255,4 @@ def test_review_condition_cannot_replace_review_material(client, monkeypatch):
          "input": {"text": "$1.chars"}},
     ], model)
     assert task["status"] == "partial"
-    assert "生成结果未通过独立评审" in task["result_summary"]
+    assert "缺少通过的独立评审" in task["error"]

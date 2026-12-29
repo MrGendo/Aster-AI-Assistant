@@ -30,3 +30,17 @@ def client():
     from aster.api.app import create_app
     with TestClient(create_app(), base_url="http://127.0.0.1") as local:
         yield local
+
+
+@pytest.fixture
+def database():
+    from aster import db
+    from aster.runtime import registry
+
+    conn = db.connect()
+    db.migrate(conn)
+    registry.ensure_builtin(conn)
+    try:
+        yield conn
+    finally:
+        conn.close()

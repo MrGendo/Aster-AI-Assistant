@@ -74,8 +74,8 @@ def test_credentials_scoped_to_model_workers(client, monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://example.org/private?ref=" + marker)
     monkeypatch.setenv("UNRELATED_ENV", marker)
     assert marker not in client.get("/api/system/status").text
-    assert marker not in str(worker_env(tmp_path))
-    model = worker_env(tmp_path, "browser_browse")
+    assert marker not in str(worker_env("text_stats", tmp_path))
+    model = worker_env("browser_browse", tmp_path)
     assert "UNRELATED_ENV" not in model and model["ANTHROPIC_API_KEY"] == marker
 
 
@@ -139,11 +139,15 @@ def test_candidate_cannot_bypass_review(client):
 
 def test_self_improve_disabled_even_for_restored_tasks(client, monkeypatch):
     monkeypatch.setattr(core, "classify", lambda goal: "platform")
-    assert client.post("/api/chat", json={"message": "调整界面"}).json()["type"] == "error"
+    monkeypatch.setenv("ASTER_ENABLE_SELF_IMPROVE", "1")
+    task = client.post("/api/chat", json={"message": "调整界面"}).json()
+    assert task["type"] == "task" and "未修改代码" in client.get(f"/api/tasks/{task['id']}").json()["result_summary"]
     with closing(connect()) as conn:
         tid = core.create_task_with_intent(conn, "调整界面", "self_improve")
         asyncio.run(core.execute(tid))
-        assert "默认关闭" in client.get(f"/api/tasks/{tid}").json()["error"]
+        assert "未修改代码" in client.get(f"/api/tasks/{tid}").json()["result_summary"]
+        assert conn.execute("SELECT count(*) FROM improvement_proposals WHERE status='manual_review'").fetchone()[0] == 2
+        assert not client.get("/api/audit").json()
 
 
 def test_replan_preserves_completed_output(client, monkeypatch):
@@ -160,7 +164,7 @@ def test_replan_preserves_completed_output(client, monkeypatch):
         assert [s["seq"] for s in remaining] == [3]
         return planner.validate_plan({"steps": [{"seq": 4, "capability": "text_stats",
                                                   "input": {"text": "数量 $1.chars"}}]},
-                                     conn, {1: {"chars"}}, start=next_seq)
+                                     conn, {1: {"chars"}}, start_seq=next_seq)
 
     monkeypatch.setattr(planner, "replan", replan)
     tid = client.post("/api/tasks", json={"goal": "规划执行：检查重规划"}).json()["id"]
@@ -184,6 +188,7 @@ def test_grades_map_to_case_id_and_block_failed_quality(client, monkeypatch):
             detail = [{"name": it["name"], "pass": i == 0} for i, it in enumerate(payload["items"])]
             return runner.RunResult(True, 0, {"detail": list(reversed(detail))})
 
+        monkeypatch.setattr(provider, "available", lambda: True)
         monkeypatch.setattr(runner, "run_capability", grade)
         report = asyncio.run(regression.run_eval(conn, "text_stats"))
         assert report["pass_rate"] == "1/2"
@@ -208,7 +213,8 @@ def test_compare_runs_both_inputs_and_real_aggregator(client, monkeypatch):
         if cap["name"] != "repo_analysis":
             return real(cap, tid, sid, payload, **opts)
         return runner.RunResult(True, 0, {
-            "verified": {"languages": "Python", "total_files": 10, "tests": "2 个文件",
+            "repo_url": payload["repo_url"],
+            "verified": {"license_files": ["LICENSE"], "languages": "Python", "total_files": 10, "tests": "2 个文件",
                          "license": "存在 LICENSE", "test_files": 2, "last_commit": "测试提交",
                          "manifests": ["pyproject.toml"]},
             "inferred": {"positioning": payload["repo_url"]}, "risks": [],
@@ -220,7 +226,7 @@ def test_compare_runs_both_inputs_and_real_aggregator(client, monkeypatch):
     result = client.get(f"/api/tasks/{tid}").json()
     assert result["status"] == "completed", result["error"]
     assert json.loads(result["steps"][-1]["depends_on"]) == [1, 2]
-    assert "初筛建议" in result["result_summary"]
+    assert "接入前建议" in result["result_summary"]
     assert len(result["result_detail"]["repositories"]) == 2
 
 
@@ -291,7 +297,6 @@ def test_latest_rejection_does_not_poison_retry(client):
 def test_search_and_watch_environments(monkeypatch):
     import subprocess
     from aster.discovery import gh
-    from aster.evolution import selfimprove
     from aster.watch import loop
 
     marker = uuid.uuid4().hex
@@ -314,8 +319,6 @@ def test_search_and_watch_environments(monkeypatch):
     assert [r["name"] for r in gh.search_repos("demo")] == ["sample/demo"]
     assert loop._head_of("https://github.com/sample/demo") == "abcd"
     assert loop._head_of("file:///example") is None
-    restart = selfimprove._restart_env()
-    assert restart["ANTHROPIC_API_KEY"] == marker and "UNRELATED_ENV" not in restart
 
 
 def test_worker_business_error_overrides_exit_zero(client, tmp_path, monkeypatch):

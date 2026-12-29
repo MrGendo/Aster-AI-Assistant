@@ -1,12 +1,12 @@
-# 主服务与本地能力。浏览器、语义记忆和深度调研使用各自的可选环境。
-fastapi>=0.115,<1
-uvicorn>=0.30,<1
-pydantic>=2.8,<3
-anthropic>=0.45,<2
-keyring>=25,<26
-httpx>=0.27,<1
+# 核心服务与无模型工具，扩展能力见 README
+fastapi==0.162.0
+uvicorn==0.54.0
+pydantic==2.13.5
+anthropic==1.17.0
+keyring==25.7.0
+httpx==0.28.1
 jieba==0.42.1
 apscheduler==3.11.3
-PyYAML>=6,<7
-pytest>=8,<10
-pytest-asyncio>=0.24,<2
+PyYAML==6.0.3
+# Python 3.12 以上不再默认提供 jieba 使用的 pkg_resources
+setuptools<81
