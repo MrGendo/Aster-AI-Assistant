@@ -41,6 +41,8 @@ TEMPLATES = {
 
 def classify(goal: str) -> str:
     """意图分类：先用确定性规则（快且零成本），LLM 可用且规则未命中时再问模型"""
+    if re.match(r"^(平台改进|平台需求|改进 Aster)[:：]", goal):
+        return "self_improve"
     # 规划执行前缀绝对优先：显式多步协作不许被单能力规则劫持（实测教训）
     if goal.startswith("规划执行：") or goal.startswith("规划执行:"):
         return "planned"
@@ -220,8 +222,8 @@ async def _execute_locked(task_id: int) -> None:
             await autoevolve.run(conn, task_id, task["goal"])
             return
 
-        # 平台自改路径（第四档）：隔离分支实现→测试门→L2 人批→合并重启
-        if intent == "self_improve":
+        # 旧自改任务和新平台需求统一收为人工提案。
+        if intent in ("self_improve", "platform"):
             from ..evolution import selfimprove
             _set_status(conn, task_id, tsm.PLANNING)
             selfimprove.ensure_steps(conn, task_id)

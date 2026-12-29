@@ -673,17 +673,17 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
             {{ analyzing ? "分析中…" : "分析运行瓶颈" }}
           </button>
         </div>
-        <p class="hint">系统从真实运行数据发现瓶颈并提改进方案；任何变更都可回滚，高风险永不自动应用。</p>
+        <p class="hint">系统从真实运行数据发现瓶颈并提改进方案；平台功能需求只生成待人工处理的提案，不会自动改码、合并或重启。</p>
         <div v-for="p in proposals" :key="p.id" class="card">
           <div class="row spread">
             <div>
               <b>提案 #{{ p.id }}</b>
-              <span class="tag">{{ { draft: "草稿", experimented: "已实验", applied: "已应用", rolled_back: "已回滚", rejected: "已拒绝" }[p.status] || p.status }}</span>
+              <span class="tag">{{ { manual_review: "待人工处理", draft: "草稿", experimented: "已实验", applied: "已应用", rolled_back: "已回滚", rejected: "已拒绝" }[p.status] || p.status }}</span>
               <span class="tag" :class="p.risk === 'high' ? 'err' : ''">{{ p.risk }} 风险</span>
             </div>
             <div>
               <button v-if="p.status === 'draft'" @click="runExperiment(p.id)">回放实验</button>
-              <button v-if="['draft', 'experimented'].includes(p.status)" class="primary" @click="applyProposal(p.id)">应用</button>
+              <button v-if="['approved', 'experimented'].includes(p.status)" class="primary" @click="applyProposal(p.id)">应用</button>
               <button v-if="p.status === 'applied'" @click="rollbackProposal(p.id)">回滚</button>
             </div>
           </div>

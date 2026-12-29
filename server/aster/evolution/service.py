@@ -144,6 +144,10 @@ def rollback(conn: sqlite3.Connection, proposal_id: int) -> dict:
 async def run_replay(conn: sqlite3.Connection, proposal_id: int | None) -> dict:
     """回放实验 v2：对回放集逐条真实执行（走完整任务通道），记录结果供 A/B 对比。
     注意：真实调用 LLM/能力，费用敏感——由用户确认后触发。"""
+    if proposal_id is not None:
+        row = conn.execute("SELECT status FROM improvement_proposals WHERE id=?", (proposal_id,)).fetchone()
+        if not row or row["status"] == "manual_review":
+            return {"ok": False, "error": "提案不存在或仅限人工处理"}
     from ..orchestrator import core as orch
 
     rows = conn.execute("SELECT * FROM replay_set").fetchall()

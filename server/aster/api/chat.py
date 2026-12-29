@@ -124,38 +124,14 @@ async def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         bg.add_task(_run, task_id)
         return {"type": "task", "id": task_id, "conversation_id": conversation_id}
 
-    # 平台自身功能需求（第四档——自改闭环）：claude 在隔离分支实现 → 测试门 →
-    # L2 人批 diff → 合并重启。仍同步落一条待办留痕（可追溯）。
+    # 平台需求仅登记人工提案。任务仍可在会话和任务中心跟踪。
     if intent == "platform":
-        import time as _pt
-        conn = connect()
-        try:
-            with tx(conn):
-                conn.execute(
-                    "INSERT INTO todos(content, priority, source, created_at) VALUES(?,?,?,?)",
-                    (f"[平台需求] {message[:180]}", "B", "agent", int(_pt.time())))
-            from ..orchestrator import core as _orch
-            task_id = _orch.create_task_with_intent(conn, message, "self_improve")
-            if conversation_id and conn.execute(
-                    "SELECT 1 FROM conversations WHERE id=?", (conversation_id,)).fetchone():
-                now2 = int(time.time())
-                with tx(conn):
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)", (conversation_id, "user", message, now2))
-                    conn.execute("INSERT INTO messages(conversation_id, role, content, created_at) "
-                                 "VALUES(?,?,?,?)",
-                                 (conversation_id, "assistant",
-                                  f"平台自改任务 #{task_id} 已启动：将在隔离分支实现该需求，"
-                                  f"过测试与人工审批后自动应用并重启。进度见任务卡", now2))
-        finally:
-            conn.close()
-        bg.add_task(_run, task_id)
-        return {"type": "task", "id": task_id, "conversation_id": conversation_id}
+        intent = "self_improve"
 
     if intent != "chat":
         conn = connect()
         try:
-            task_id = orchestrator.create_task(conn, message)
+            task_id = orchestrator.create_task_with_intent(conn, message, intent)
             # 会话留痕：存在活动会话时任务型输入也进历史（恢复会话可见完整过程，
             # 此前任务卡只在当次对话流里、刷新即失——技术债修复）
             if conversation_id and conn.execute(
