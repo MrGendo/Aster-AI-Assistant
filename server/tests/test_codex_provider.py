@@ -5,6 +5,8 @@ import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from threading import get_ident
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,7 +41,14 @@ mode = (base / "mode").read_text() if (base / "mode").is_file() else "normal"
 assert not any(key.startswith(("ANTHROPIC_", "OPENAI_", "ASTER_")) or key in
                ("GH_TOKEN", "CODEX_API_KEY", "UNRELATED_ENV") for key in os.environ)
 assert not list(pathlib.Path.cwd().iterdir())
+assert os.getpid() == os.getpgrp()
+(base / "cwd").write_text(str(pathlib.Path.cwd()))
 if args == ["login", "status"]:
+    if mode == "login_sleep":
+        (base / "pid").write_text(str(os.getpid()))
+        time.sleep(30)
+    if mode == "login_large":
+        print("PRIVATE_DIAGNOSTIC"*5000)
     print("Logged in using ChatGPT" if mode != "wrong_account" else "Logged in using API key", file=sys.stderr)
     sys.exit(0)
 assert args[:3] == ["-a", "never", "exec"]
@@ -95,7 +104,7 @@ def test_codex_from_chat_to_files_and_followup(codex, client, monkeypatch):
     assert task["status"] == "completed" and task["tokens_used"] == 120
     assert client.get(url + "/file").json()["text"] == "字数为 2"
     assert json.loads(task["quality_json"])["reviews"] == [{"step": 3, "pass": True}]
-    follow = client.post("/api/chat", json={"message": "对话：上一次统计的结果是什么？",
+    follow = client.post("/api/chat", json={"message": "上一次统计的结果是什么？", "followup_id": request["id"],
                                           "conversation_id": request["conversation_id"]}).json()
     assert follow["type"] == "chat"
     prompts = [json.loads(s) for s in (codex / "calls").read_text().splitlines()]
@@ -255,8 +264,12 @@ def test_oversized_input_stops_before_inference(codex, client):
 
 
 @pytest.mark.parametrize("stop", ["cancel", "offline", "quick_toggle"])
-def test_stop_terminates_inflight_cli(codex, client, database, stop):
-    (codex / "mode").write_text("sleep")
+@pytest.mark.parametrize("phase", ["probe", "login", "exec"])
+def test_stop_terminates_inflight_cli(codex, client, database, stop, phase):
+    if phase == "login":
+        # 预热探测缓存，确保被中断的是实际推理前的身份复查。
+        assert router.available()
+    (codex / "mode").write_text("sleep" if phase == "exec" else "login_sleep")
     tid = core.create_task(database, "规划执行：中断测试")
     with ThreadPoolExecutor(1) as pool:
         job = pool.submit(asyncio.run, core.execute(tid))
@@ -264,6 +277,7 @@ def test_stop_terminates_inflight_cli(codex, client, database, stop):
         while not (codex / "pid").exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         pid = int((codex / "pid").read_text())
+        (codex / "mode").write_text("normal")
         if stop == "cancel":
             assert client.post(f"/api/tasks/{tid}/cancel").json()["ok"]
         else:
@@ -273,8 +287,13 @@ def test_stop_terminates_inflight_cli(codex, client, database, stop):
         job.result(timeout=4)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)
+    assert not os.path.exists((codex / "cwd").read_text())
     result = client.get(f"/api/tasks/{tid}").json()
     assert result["status"] == ("cancelled" if stop == "cancel" else "failed")
+    if phase != "exec":
+        assert not (codex / "calls").exists()
+    if stop == "cancel":
+        assert router.available()  # 取消单个请求不能污染其他任务的登录状态。
 
 
 def test_forbid_external_extensions_and_generated_workers(codex, database, client):
@@ -296,3 +315,112 @@ def test_proxy_allows_only_existing_loopback_without_credentials(monkeypatch):
         assert "HTTPS_PROXY" not in cli._env()
     monkeypatch.setattr(cli, "getproxies", lambda: {"https": "http://127.0.0.1:3128"})
     assert cli._env()["HTTPS_PROXY"] == "http://127.0.0.1:3128"
+
+
+def test_login_timeout_cleans_up_before_inference(codex, database, monkeypatch):
+    (codex / "mode").write_text("login_sleep")
+    monkeypatch.setattr(cli, "TIMEOUT", 1)
+    with pytest.raises(cli.CodexError, match="超时"):
+        router.chat([])
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((codex / "pid").read_text()), 0)
+    assert not os.path.exists((codex / "cwd").read_text())
+    assert not (codex / "calls").exists()
+
+
+def test_login_diagnostic_is_bounded(codex, database):
+    (codex / "mode").write_text("login_large")
+    with pytest.raises(cli.CodexError, match="响应过大"):
+        router.chat([])
+    assert not (codex / "calls").exists()
+
+
+def test_wait_login_and_exec_share_deadline(codex, database, monkeypatch):
+    # 模拟排队后仅剩 1 秒，登录过程又用去最后 1 秒。真实 CLI 替身不能再进入推理。
+    elapsed = 0
+    acquire, login = cli._slot.acquire, cli._check_login
+
+    def queued(timeout):
+        nonlocal elapsed
+        elapsed += cli.TIMEOUT - 1
+        return acquire(timeout=timeout)
+
+    def logged_in(*args):
+        nonlocal elapsed
+        credentials = login(*args)
+        elapsed += 1
+        return credentials
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(cli._slot, "acquire", queued)
+    monkeypatch.setattr(cli, "_check_login", logged_in)
+    with pytest.raises(cli.CodexError, match="超时"):
+        router.chat([])
+    assert not (codex / "calls").exists()
+
+
+@pytest.mark.parametrize("intent", ["chat", "planned"])
+def test_provider_checks_run_outside_event_loop(codex, client, database, monkeypatch, intent):
+    seen = []
+    public_config = router.public_config
+
+    def config():
+        seen.append(get_ident())
+        return public_config()
+
+    monkeypatch.setattr(router, "public_config", config)
+    tid = core.create_task_with_intent(database, "测试", intent)
+    asyncio.run(core.execute(tid))
+    assert client.get(f"/api/tasks/{tid}").json()["status"] == "completed"
+    assert seen and get_ident() not in seen
+
+
+@pytest.mark.parametrize("case,verdict", [
+    ("pass", "通过"), ("reject_tail", "未通过"), ("oversize", "未执行"),
+    ("offline", "未执行"), ("budget", "未执行"),
+])
+def test_only_full_report_review_can_pass(codex, client, database, monkeypatch, case, verdict):
+    md = "# 测试报告\n" + "正文" * (8100 if case == "oversize" else 3500) + "末尾需要核实"
+    calls = []
+
+    def model(messages, **kwargs):
+        calls.append(messages[0]["content"])
+        if len(calls) == 1:
+            if case == "offline":
+                cli.set_enabled(False)
+            return md, 23
+        ok = not (case == "reject_tail" and "末尾需要核实" in calls[-1])
+        return json.dumps({"pass": ok, "reason": "检查报告末尾"}), 7
+
+    if case == "budget":
+        gateway.set_setting(database, "budget.max_tokens", "23")
+    monkeypatch.setattr(router, "chat_with_usage", model)
+    tid = client.post("/api/chat", json={"message": "生成报告：按给定测试材料整理"}).json()["id"]
+    url = f"/api/tasks/{tid}"
+    result = client.get(url).json()
+    assert result["status"] == ("completed" if verdict == "通过" else "partial")
+    assert json.loads(result["quality_json"])["交付终检"] == verdict
+    assert client.get(url + "/file").text == md
+    if verdict == "未执行":
+        assert len(calls) == 1 and result["tokens_used"] == 23 and result["error"]
+    else:
+        assert len(calls) == 2 and result["tokens_used"] == 30
+        assert json.loads(calls[-1].split("上游产出：", 1)[1]) == {"report": md}
+
+
+def test_external_research_review_states_its_scope(codex, client, database, monkeypatch):
+    from aster.runtime import artifacts
+    monkeypatch.setattr(artifacts, "DATA_DIR", codex)
+    report = codex / "reports" / "example.md"
+    report.parent.mkdir()
+    report.write_text("不应自动送审的本地正文")
+    result = runner.RunResult(True, 0, {"summary": "合成摘要", "sources": ["合成来源"],
+                                        "report_path": str(report)})
+    monkeypatch.setattr(runner, "run_capability", lambda *a, **kw: result)
+    tid = core.create_task_with_intent(database, "调研测试", "deep_research")
+    asyncio.run(core.execute(tid))
+    task = client.get(f"/api/tasks/{tid}").json()
+    assert task["status"] == "completed"
+    assert "不含报告全文" in json.loads(task["quality_json"])["评审范围"]
+    prompt = (codex / "calls").read_text()
+    assert "合成摘要" in prompt and "合成来源" in prompt and report.read_text() not in prompt

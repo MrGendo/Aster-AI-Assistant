@@ -71,12 +71,16 @@ def approvals(status: str = "pending") -> list[dict]:
             rows = conn.execute(
                 "SELECT a.id, a.risk, a.reason, a.requested_at, tc.capability, tc.task_id "
                 "FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
-                "WHERE a.decision IS NULL ORDER BY a.id DESC"
+                "LEFT JOIN tasks t ON t.id=tc.task_id "
+                "WHERE a.decision IS NULL AND (tc.task_id IS NULL OR t.status='awaiting_user') "
+                "ORDER BY a.id DESC"
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT a.*, tc.capability, tc.task_id FROM approvals a "
-                "JOIN tool_calls tc ON tc.id=a.tool_call_id ORDER BY a.id DESC LIMIT 100"
+                "JOIN tool_calls tc ON tc.id=a.tool_call_id LEFT JOIN tasks t ON t.id=tc.task_id "
+                "WHERE a.decision IS NOT NULL OR tc.task_id IS NULL OR t.status='awaiting_user' "
+                "ORDER BY a.id DESC LIMIT 100"
             ).fetchall()
         return [dict(r) for r in rows]
     finally:

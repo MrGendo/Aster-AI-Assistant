@@ -4,6 +4,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import MarkdownIt from "markdown-it";
 import ResultView from "./ResultView.vue";
+import EvaluationReport from "./EvaluationReport.vue";
 
 // 对话流里的 markdown 渲染（与 ResultView 同规则：html:false 防注入）
 const md = new MarkdownIt({ html: false, linkify: true }).disable("image");
@@ -16,7 +17,10 @@ const memories = ref([]);
 const pendingApprovals = ref([]);
 const sys = ref(null);
 const goalText = ref("");
+const messageBox = ref(null);
+const followupId = ref(null);
 const detail = ref(null);
+const detailPanel = ref(null);
 const sending = ref(false);
 const serviceError = ref("");
 let refreshTimer;
@@ -24,6 +28,13 @@ let taskTimer;
 // 多轮对话线程（与任务卡并存：任务型输入走任务链，对话型挂线程）
 const convId = ref(null);
 const thread = ref([]);
+const openingConversation = ref(false);
+watch(convId, () => { followupId.value = null; });
+function followUp(id) {
+  // 追问只绑定目标，不覆盖已输入的草稿，仍由用户确认发送。
+  followupId.value = id;
+  messageBox.value?.focus();
+}
 function newConversation() {
   convId.value = null;
   thread.value = [];
@@ -38,7 +49,10 @@ function toggleSelect(tid) {
   selectedIds.value = selectedIds.value.includes(tid)
     ? selectedIds.value.filter((x) => x !== tid) : [...selectedIds.value, tid];
 }
-async function searchTasks() { tasks.value = await api(`/tasks?query=${encodeURIComponent(searchQuery.value.trim())}&limit=100`); }
+watch(tasks, (rows) => {
+  // 过滤或刷新使任务离开当前页时，清除隐藏的勾选。
+  selectedIds.value = selectedIds.value.filter(id => rows.some(t => t.id === id));
+});
 async function clearSearch() { searchQuery.value = ""; refresh(); }
 const allSelected = computed(() =>
   tasks.value.length > 0 && tasks.value.every((t) => selectedIds.value.includes(t.id)));
@@ -47,21 +61,36 @@ function toggleSelectAll() {
   selectedIds.value = allSelected.value ? [] : tasks.value.map((t) => t.id);
 }
 async function batchDelete() {
-  const ids = [...selectedIds.value];
+  const ids = selectedIds.value.filter(id => tasks.value.some(t => t.id === id));
   if (!ids.length || !confirm(`确认删除选中的 ${ids.length} 个任务？（审计记录保留）`)) return;
-  await api("/tasks/batch_delete", { method: "POST", body: JSON.stringify({ ids }) });
-  selectedIds.value = [];
-  refresh();
+  const result = await api("/tasks/batch_delete", { method: "POST", body: JSON.stringify({ ids }) });
+  if (result.error) return alert(result.error);
+  const failed = result.detail.filter(item => !item.ok);
+  selectedIds.value = failed.map(item => item.id);
+  for (const item of result.detail) if (item.ok) taskDeleted(item.id);
+  await refresh();
+  if (failed.length) alert(`已删除 ${result.deleted} 项，以下任务未删除。\n` +
+    failed.map(item => `#${item.id} ${item.error}`).join("\n"));
 }
-async function toggleDetail(tid) {
-  if (detailId.value === tid) { detailId.value = null; return; }
+async function toggleDetail(tid, fromChat = false) {
+  if (!fromChat && detailId.value === tid) { detailId.value = null; return; }
+  tab.value = "tasks";
   detailId.value = tid;
-  detail.value = null;
-  await updateCard(tid);
+  detail.value = taskCards.value[tid] || null;
+  updateCard(tid);
+  await nextTick();
+  detailPanel.value?.scrollIntoView({ block: "nearest" });
+}
+function taskDeleted(tid) {
+  if (detailId.value === tid) detailId.value = null;
+  if (followupId.value === tid) followupId.value = null;
+  if (taskCards.value[tid]) updateCard(tid);
 }
 async function deleteTask(tid) {
   if (!confirm(`确认删除任务 #${tid}？（执行审计记录会保留）`)) return;
-  await api(`/tasks/${tid}`, { method: "DELETE" });
+  const result = await api(`/tasks/${tid}`, { method: "DELETE" });
+  if (result.error) return alert(result.error);
+  taskDeleted(tid);
   refresh();
 }
 // 历史任务全部收在任务中心；首页只保留对话（用户 2026-11-05 定稿）
@@ -70,6 +99,11 @@ const newMem = ref({ scope: "preference", content: "" });
 const cands = ref([]);
 const candUrl = ref("");
 const report = ref(null);
+const candError = ref("");
+const submittingCand = ref(false);
+const testInstance = computed(() => sys.value?.provider?.can_toggle || caps.value.some(c => c.test_blocked));
+const advice = { integrate: "建议接入", test: "建议测试", watch: "继续观察", hold: "暂缓", reject: "不建议接入" };
+let reportRequest = 0;
 const draft = ref(null);
 // Stage 4：成长与进化
 const proposals = ref([]);
@@ -86,7 +120,7 @@ async function api(path, opts) {
   const res = await fetch(`/api${path}`, {
     headers: { "Content-Type": "application/json" }, ...opts,
   });
-  return res.ok ? res.json() : { error: (await res.json().catch(() => ({}))).detail || "请求失败" };
+  return res.ok ? res.json() : { httpStatus: res.status, error: (await res.json().catch(() => ({}))).detail || "请求失败" };
 }
 
 const switchingModel = ref(false);
@@ -174,13 +208,40 @@ const LIFECYCLE_TEXT = {
   isolated_test: "测试过", integration_eval: "接入评估", pending_approval: "待批准",
   integration_verified: "验证过", active: "已接入", archived: "已归档",
 };
-async function submitCand() {
-  const u = candUrl.value.trim();
-  if (!u) return;
-  await api("/candidates", { method: "POST", body: JSON.stringify({ repo_url: u }) });
-  candUrl.value = ""; refresh();
+async function submitCand(url = candUrl.value) {
+  const u = url.trim();
+  if (!u || submittingCand.value) return;
+  submittingCand.value = true;
+  candError.value = "";
+  try {
+    const r = await api("/candidates", { method: "POST", body: JSON.stringify({ repo_url: u }) });
+    if (r.error) { candError.value = r.error; return; }
+    if (candUrl.value.trim() === u) candUrl.value = "";
+    if (report.value?.candidate_id === r.id) closeReport();
+    await refresh();
+  } catch {
+    candError.value = "提交结果未确认，请检查候选列表后再试。";
+  } finally {
+    submittingCand.value = false;
+  }
 }
-async function openReport(id) { report.value = await api(`/candidates/${id}/report`); }
+function closeReport() {
+  reportRequest++;
+  report.value = null;
+}
+async function openReport(id) {
+  closeReport();
+  const request = reportRequest;
+  candError.value = "";
+  try {
+    const r = await api('/candidates/' + id + '/report');
+    if (request !== reportRequest) return;
+    if (r.error) candError.value = r.error;
+    else report.value = r;
+  } catch {
+    if (request === reportRequest) candError.value = "读取报告失败，请稍后重试。";
+  }
+}
 async function genScaffold(id) {
   const r = await api('/candidates/' + id + '/scaffold', { method: "POST" });
   if (r.error) return alert(r.error);
@@ -202,11 +263,21 @@ async function integrateCand(id) {
   if (r.error) alert(r.error);
   await refresh();
 }
-async function archiveCand(id) { await api(`/candidates/${id}/archive`, { method: "POST", body: JSON.stringify({ reason: "用户手动归档" }) }); refresh(); }
+async function archiveCand(id) {
+  if (!confirm("归档后无法再次提交此仓库，确认归档？")) return;
+  try {
+    const r = await api('/candidates/' + id + '/archive', { method: "POST", body: JSON.stringify({ reason: "用户手动归档" }) });
+    candError.value = r.error || "";
+    await refresh();
+  } catch {
+    candError.value = "归档结果未确认，请刷新后检查。";
+  }
+}
 
 async function submitGoal(event) {
-  if (sending.value || event?.isComposing || !goalText.value.trim()) return;
+  if (sending.value || openingConversation.value || event?.isComposing || !goalText.value.trim()) return;
   sending.value = true;
+  convPanel.value = false;
   try {
     await sendMessage();
   } catch {
@@ -220,7 +291,9 @@ async function sendMessage() {
   const goal = goalText.value.trim();
   if (!goal) return;
   // 单一入口：服务端分类——任务型在流里开任务卡气泡，对话/待办型进线程
-  const r = await api("/chat", { method: "POST", body: JSON.stringify({ message: goal, conversation_id: convId.value || undefined }) });
+  const target = followupId.value;
+  const body = { message: goal, conversation_id: convId.value || undefined, followup_id: target || undefined };
+  const r = await api("/chat", { method: "POST", body: JSON.stringify(body) });
   if (r.conversation_id) convId.value = r.conversation_id;
   if (r.type && r.type !== "error" && goalText.value.trim() === goal) goalText.value = "";
   if (r.type === "task") {
@@ -229,7 +302,9 @@ async function sendMessage() {
     await Promise.all([refresh(), updateCard(r.id)]);
   } else if (r.type === "chat") {
     convId.value = r.conversation_id;
-    thread.value.push({ role: "user", content: goal }, { role: "assistant", content: r.reply });
+    followupId.value = null;
+    thread.value.push({ role: "user", content: target ? `关于任务 #${target}，${goal}` : goal },
+                      { role: "assistant", content: r.reply });
   } else if (r.type === "todo") {
     // 待办/闹钟/定时回执进对话线程，同时刷新待办与调度列表
     thread.value.push({ role: "user", content: goal }, { role: "assistant", content: r.reply });
@@ -243,27 +318,32 @@ async function sendMessage() {
 // 一个计时器跟踪所有未完成卡片，避免每个会话长期占用浏览器的连接名额。
 const taskCards = ref({});
 const pendingReads = new Map();
+const failedReads = ref(new Set());
 async function updateCard(id) {
-  const request = api('/tasks/' + id);
+  const request = api('/tasks/' + id, { signal: AbortSignal.timeout(15000) });
   pendingReads.set(id, request);
   try {
     const data = await request;
     if (pendingReads.get(id) !== request) return;
+    // 只有 404 能确认任务不存在。临时故障时保留上次结果，避免引导用户重复执行。
+    if (data.id !== id && data.httpStatus !== 404) throw new Error();
+    failedReads.value.delete(id);
     const card = data.id ? data : { id, status: "failed", goal: "任务已不可用", error: data.error, missing: true };
+    if (followupId.value === id && !card.result_summary) followupId.value = null;
     if (detailId.value === id) detail.value = card;
     if (thread.value.some(m => m.role === "task" && m.id === id)) taskCards.value[id] = card;
   } catch {
-    serviceError.value = "任务状态暂时不可用，正在重试。";
+    if (pendingReads.get(id) === request) failedReads.value.add(id);
   } finally {
     if (pendingReads.get(id) === request) pendingReads.delete(id);
   }
 }
 function pollCards() {
-  const ids = new Set(thread.value.filter(m => m.role === "task").map(m => m.id));
-  if (detailId.value) ids.add(detailId.value);
-  for (const id of ids) {
-    const card = detailId.value === id ? detail.value : taskCards.value[id];
-    if (!pendingReads.has(id) && !isTerminal(card?.status)) updateCard(id);
+  // 重新打开会话时，即使另一个标签页里已有详情，仍需补齐当前会话的卡片。
+  const cards = new Map(thread.value.filter(m => m.role === "task").map(m => [m.id, taskCards.value[m.id]]));
+  if (detailId.value && !cards.has(detailId.value)) cards.set(detailId.value, detail.value);
+  for (const [id, card] of cards) {
+    if (!pendingReads.has(id) && (failedReads.value.has(id) || !isTerminal(card?.status))) updateCard(id);
   }
 }
 function restoreThread(data) {
@@ -391,8 +471,25 @@ const schedules = ref([]);
 const notifications = ref([]);
 const notifOpen = ref(false);
 const schedForm = ref({ kind: "task", goal: "", when: "" });
-async function loadSchedules() { schedules.value = await api("/schedules"); }
-async function loadNotifications() { notifications.value = await api("/notifications?limit=20"); }
+const scheduleError = ref("");
+const addingSchedule = ref(false);
+async function loadSchedules() {
+  try {
+    const rows = await api("/schedules");
+    if (Array.isArray(rows)) schedules.value = rows;
+    else scheduleError.value = rows.error;
+  } catch {
+    scheduleError.value = "暂时无法读取定时列表。";
+  }
+}
+async function loadNotifications() {
+  try {
+    const rows = await api("/notifications?limit=20");
+    if (Array.isArray(rows)) notifications.value = rows;
+  } catch {
+    // 暂时断线时保留已有通知，等待下一次轮询。
+  }
+}
 async function markAllRead() {
   await api("/notifications/read", { method: "POST", body: JSON.stringify({ ids: [] }) });
   loadNotifications();
@@ -414,19 +511,41 @@ function schedDesc(s) {
   if (t.run_at) return new Date(t.run_at * 1000).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   return "";
 }
+function oneTimeState(s) {
+  const t = JSON.parse(s.trigger_json || "{}");
+  if (t.type !== "date" || s.enabled) return "";
+  if (s.last_run_at != null) return "已触发，请核对结果";
+  return t.run_at * 1000 <= Date.now() ? "已过期" : "";
+}
+async function changeSchedule(path, method, data) {
+  scheduleError.value = "";
+  try {
+    const r = await api("/schedules" + path, { method, body: JSON.stringify(data) });
+    if (r.error) scheduleError.value = r.error;
+    return !r.error;
+  } catch {
+    scheduleError.value = "操作结果未确认，请检查最新列表后再试。";
+    return false;
+  } finally {
+    await loadSchedules();
+  }
+}
 async function addSchedule() {
+  if (addingSchedule.value) return;
   const { kind, goal, when } = schedForm.value;
   if (!goal.trim() || !when.trim()) return alert("目标和时间都要填");
-  const r = await api("/schedules", { method: "POST", body: JSON.stringify({ kind, goal, when: `${goal} ${when}` }) });
-  if (r.error) return alert(r.error);
-  schedForm.value = { kind: "task", goal: "", when: "" };
-  loadSchedules();
+  addingSchedule.value = true;
+  try {
+    const ok = await changeSchedule("", "POST", { kind, goal, when: goal + " " + when });
+    if (ok && schedForm.value.goal === goal && schedForm.value.when === when && schedForm.value.kind === kind) {
+      schedForm.value = { kind: "task", goal: "", when: "" };
+    }
+  } finally {
+    addingSchedule.value = false;
+  }
 }
-async function toggleSched(s) {
-  await api(`/schedules/${s.id}`, { method: "PATCH", body: JSON.stringify({ enabled: !s.enabled }) });
-  loadSchedules();
-}
-async function delSched(id) { await api(`/schedules/${id}`, { method: "DELETE" }); loadSchedules(); }
+function toggleSched(s) { return changeSchedule("/" + s.id, "PATCH", { enabled: !s.enabled }); }
+function delSched(id) { return changeSchedule("/" + id, "DELETE"); }
 
 // 历史会话面板：开新对话后旧会话仍可查看（数据一直在库，此前无入口）
 const convList = ref([]);
@@ -440,11 +559,20 @@ async function delConversation(cid) {
   loadConvList();
 }
 async function openConversation(cid) {
-  if (!cid) return;
-  convId.value = cid;
+  if (!cid || sending.value || openingConversation.value) return;
+  openingConversation.value = true;
   convPanel.value = false;
-  const d = await api(`/chat/${cid}`);
-  if (convId.value === cid) restoreThread(d);
+  try {
+    // 先加载成功再一起切换会话和消息，避免把旧草稿发到还没显示的新会话。
+    const data = await api(`/chat/${cid}`, { signal: AbortSignal.timeout(15000) });
+    if (data.conversation_id !== cid || !Array.isArray(data.messages)) throw new Error();
+    convId.value = cid;
+    restoreThread(data);
+  } catch {
+    serviceError.value = "会话读取失败，已保留原对话，请重试。";
+  } finally {
+    openingConversation.value = false;
+  }
 }
 
 // 对话流自动滚底（学 chatgpt-web：新消息永远在视野内）
@@ -461,13 +589,17 @@ onMounted(() => {
   loadNotifications();
   // 最新会话可能比用户首次发送更晚返回，不得覆盖新消息。
   api("/chat/latest").then((d) => {
-    if (d?.conversation_id && !convId.value && !thread.value.length && !sending.value) {
+    if (d?.conversation_id && !convId.value && !thread.value.length && !sending.value && !openingConversation.value) {
       convId.value = d.conversation_id;
       restoreThread(d);
     }
   });
   // 待审批/任务状态/通知自动刷新：否则审批角标与闹钟不出现（实测反馈）
-  refreshTimer = setInterval(() => { refresh(); loadNotifications(); }, 5000);
+  refreshTimer = setInterval(() => {
+    refresh();
+    loadNotifications();
+    if (tab.value === "sched") loadSchedules();
+  }, 5000);
   taskTimer = setInterval(pollCards, 1500);
 });
 onUnmounted(() => {
@@ -515,8 +647,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
         <div class="chat-top">
           <span class="chat-title">{{ sys?.provider.can_toggle ? modelStatus : "对话" }}</span>
           <span class="hint">{{ sys?.provider.mode === "codex" ? "使用 Codex 额度" : sys?.provider_ready ? "模型已就绪" : "本地工具可用" }} · 跟踪任务和审批</span>
-          <button class="ghost" :disabled="sending" @click="convPanel = !convPanel; loadConvList()">历史会话</button>
-          <button v-if="convId" :disabled="sending" class="ghost" @click="newConversation">新对话</button>
+          <button class="ghost" :disabled="sending || openingConversation" @click="convPanel = !convPanel; loadConvList()">{{ openingConversation ? "正在读取…" : "历史会话" }}</button>
+          <button v-if="convId" :disabled="sending || openingConversation" class="ghost" @click="newConversation">新对话</button>
         </div>
         <!-- 历史会话面板：点标题切回该会话查看全部往来 -->
         <div v-if="convPanel" class="conv-panel">
@@ -557,10 +689,13 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
                           :disabled="!!taskCards[m.id].cancel_requested" @click="cancelTask(m.id)">
                     {{ taskCards[m.id].cancel_requested ? "正在取消" : "取消" }}
                   </button>
-                  <button class="ghost tiny" @click="tab = 'tasks'; detailId = null; toggleDetail(m.id)">详情</button>
+                  <button v-if="sys?.provider_ready && ['completed','partial'].includes(taskCards[m.id].status) && taskCards[m.id].result_summary"
+                          class="ghost tiny" :disabled="sending || openingConversation" @click="followUp(m.id)">追问</button>
+                  <button class="ghost tiny" @click="toggleDetail(m.id, true)">详情</button>
                 </div>
               </div>
               <div class="task-goal">{{ taskCards[m.id].goal }}</div>
+              <p v-if="taskCards[m.id].tokens_used > 0" class="meta">任务累计 {{ taskCards[m.id].tokens_used.toLocaleString() }} token</p>
               <!-- 紧凑步骤列表：进度与流程在聊天卡内实时可见（自动进化/多步任务） -->
               <div v-if="(taskCards[m.id].steps || []).length" class="task-steps">
                 <div v-for="s in taskCards[m.id].steps" :key="s.id" class="mini-step"
@@ -591,14 +726,21 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
                 </div>
               </template>
             </div>
+            <p v-if="m.role === 'task' && failedReads.has(m.id)" class="warn-note" role="status">
+              任务 #{{ m.id }} 状态暂时不可用，正在重试。
+            </p>
           </template>
         </div>
         <p v-if="serviceError" class="err" role="alert">{{ serviceError }}</p>
+        <div v-if="followupId" class="row spread followup">
+          <span>追问任务 #{{ followupId }} · {{ taskCards[followupId]?.goal }}</span>
+          <button class="ghost tiny" :disabled="sending" @click="followUp(null)">取消追问</button>
+        </div>
         <div class="chat-input">
-          <textarea v-model="goalText" aria-label="任务或消息" rows="2" maxlength="4000"
+          <textarea v-model="goalText" ref="messageBox" aria-label="任务或消息" rows="2" maxlength="4000"
                     placeholder="描述目标 / 提问 / 加待办 / 设提醒…（Enter 发送，Shift+Enter 换行）"
                     @keydown.enter.exact.prevent="submitGoal"></textarea>
-          <button class="primary" :disabled="sending || !goalText.trim()" @click="submitGoal">{{ sending ? "提交中" : "发送" }}</button>
+          <button class="primary" :disabled="sending || openingConversation || !goalText.trim()" @click="submitGoal">{{ sending ? "提交中" : "发送" }}</button>
         </div>
       </section>
 
@@ -655,8 +797,9 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
                  :placeholder="schedForm.kind === 'task' ? '任务目标，如：给我热点日报' : '提醒内容，如：开会'" />
           <input v-model="schedForm.when" style="width:220px"
                  placeholder="时间：每天 9:30 / 每 30 分钟 / 明天 15 点" @keydown.enter="addSchedule" />
-          <button class="primary" @click="addSchedule">添加</button>
+          <button class="primary" :disabled="addingSchedule" @click="addSchedule">添加</button>
         </div>
+        <p v-if="scheduleError" role="alert" class="form-error">{{ scheduleError }}</p>
         <div v-for="s in schedules" :key="s.id" class="card task-row">
           <span class="tag">{{ s.kind === 'task' ? '任务' : '闹钟' }}</span>
           <span class="goal">{{ s.goal.slice(0, 60) }}</span>
@@ -664,7 +807,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
           <span v-if="s.next_run_at" class="hint">下次 {{ new Date(s.next_run_at * 1000).toLocaleString() }}</span>
           <span v-if="s.last_task_id" class="tag">最近 #{{ s.last_task_id }}</span>
           <span class="row-actions">
-            <button class="ghost" @click="toggleSched(s)">{{ s.enabled ? '停用' : '启用' }}</button>
+            <span v-if="oneTimeState(s)" class="hint">{{ oneTimeState(s) }}</span>
+            <button v-else class="ghost" @click="toggleSched(s)">{{ s.enabled ? '停用' : '启用' }}</button>
             <button class="ghost danger" @click="delSched(s.id)">删除</button>
           </span>
         </div>
@@ -677,10 +821,26 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
           <h1>任务中心</h1>
           <div class="row" style="margin:0">
             <input v-model="searchQuery" style="width:220px" placeholder="关键词搜索目标/结果/错误"
-                   @keydown.enter="searchTasks" />
-            <button @click="searchTasks">搜索</button>
+                   @keydown.enter="refresh" />
+            <button @click="refresh">搜索</button>
             <button v-if="searchQuery" class="ghost" @click="clearSearch">清空</button>
           </div>
+        </div>
+        <!-- 详情独立于搜索结果，历史会话中的任务可能已不在最近列表。 -->
+        <div v-if="detailId" class="card detail" ref="detailPanel">
+          <div class="row spread">
+            <h2>#{{ detailId }} <span v-if="detail" class="st" :class="detail.status">{{ STATUS_TEXT[detail.status] }}</span></h2>
+            <button class="ghost" @click="detailId = null">收起</button>
+          </div>
+          <p v-if="failedReads.has(detailId)" class="warn-note" role="status">任务状态暂时不可用，正在重试。</p>
+          <p v-else-if="!detail" class="hint">正在读取任务…</p>
+          <template v-if="detail">
+            <p class="goal-full">{{ detail.goal }}</p>
+            <button v-if="!detail.missing && isTerminal(detail.status) && !['self_improve','platform','evolve'].includes(detail.intent)"
+                    @click="rememberCase(detail)">保存为回归用例</button>
+            <ResultView :key="detail.id" :task="detail" :pending="pendingApprovals"
+                        @approve="approveAndRetry" @reject="(aid) => rejectApproval(aid)" />
+          </template>
         </div>
         <div v-if="selectedIds.length" class="card batch-bar">
           已选 {{ selectedIds.length }} 项
@@ -703,17 +863,6 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
               <button v-if="['failed','cancelled','partial','awaiting_user'].includes(t.status)" class="ghost" @click="retryTask(t.id)">重试</button>
               <button v-if="isTerminal(t.status)" class="ghost danger" @click="deleteTask(t.id)">删除</button>
             </span>
-          </div>
-          <div v-if="detailId === t.id && detail" class="card detail">
-            <div class="row spread">
-              <h2>#{{ detail.id }} <span class="st" :class="detail.status">{{ STATUS_TEXT[detail.status] }}</span></h2>
-              <button class="ghost" @click="detailId = null">收起</button>
-            </div>
-            <p class="goal-full">{{ detail.goal }}</p>
-            <button v-if="isTerminal(detail.status) && !['self_improve','platform','evolve'].includes(detail.intent)"
-                    @click="rememberCase(detail)">保存为回归用例</button>
-            <ResultView :task="detail" :pending="pendingApprovals"
-                        @approve="approveAndRetry" @reject="(aid) => rejectApproval(aid)" />
           </div>
         </template>
 
@@ -757,31 +906,36 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
       <!-- 发现与评估（Stage 2）：结论先行，证据可展开（PRD §10.6） -->
       <section v-if="tab === 'disc'">
         <h1>发现与评估</h1>
-        <div class="row">
-          <input v-model="candUrl" placeholder="粘贴 GitHub 仓库链接启动评估" @keydown.enter="submitCand" />
-          <button class="primary" @click="submitCand">评估</button>
-        </div>
+        <p class="hint">仅支持公开 GitHub 仓库。会联网读取主仓及最多两个对照仓。{{ sys?.provider_ready ? "模型分析将消耗当前模型额度。" : "当前只采集静态证据。" }}</p>
+        <form class="row cand-form" @submit.prevent="submitCand()">
+          <input aria-label="公开仓库地址" v-model="candUrl" placeholder="https://github.com/owner/repo" />
+          <button class="primary" :disabled="!candUrl.trim() || submittingCand">评估</button>
+        </form>
+        <p role="alert" v-if="candError" class="form-error">{{ candError }}</p>
         <div v-for="c in cands" :key="c.id" class="card cand">
           <div class="row spread">
-            <div><b>{{ c.name }}</b> <span class="tag">{{ LIFECYCLE_TEXT[c.lifecycle] || c.lifecycle }}</span>
-              <span v-if="c.recommendation" class="tag rec">建议：{{ c.recommendation }}</span></div>
             <div>
-              <button @click="openReport(c.id)">报告</button>
-              <button v-if="c.lifecycle === 'compared'" @click="genScaffold(c.id)">生成适配草稿</button>
-              <button v-if="['compared','pending_approval'].includes(c.lifecycle)" @click="openDraft(c.id)">看草稿</button>
-              <button v-if="['compared','integration_eval','pending_approval'].includes(c.lifecycle)" @click="testAdapter(c.id)">隔离测试</button>
-              <button v-if="c.lifecycle === 'pending_approval'" class="primary" @click="integrateCand(c.id)">批准接入</button>
+              <b>{{ c.repo_url.replace("https://github.com/", "") }}</b>
+              <span v-if="c.evaluating" class="tag">正在评估…</span>
+              <template v-else>
+                <span class="tag">{{ LIFECYCLE_TEXT[c.lifecycle] || c.lifecycle }}</span>
+                <span v-if="c.recommendation" class="tag rec">{{ advice[c.recommendation] || "待核查" }}</span>
+              </template>
+            </div>
+            <div v-if="!c.evaluating" class="cand-actions">
+              <button v-if="report?.candidate_id === c.id && report.id === c.report_id" @click="closeReport">收起报告</button>
+              <button v-else-if="c.report_id" @click="openReport(c.id)">查看报告</button>
+              <button v-if="c.lifecycle !== 'archived'" :disabled="submittingCand" @click="submitCand(c.repo_url)">重新评估</button>
+              <template v-if="!testInstance">
+                <button v-if="c.lifecycle === 'compared'" @click="genScaffold(c.id)">生成适配草稿</button>
+                <button v-if="['compared','pending_approval'].includes(c.lifecycle)" @click="openDraft(c.id)">看草稿</button>
+                <button v-if="['compared','integration_eval','pending_approval'].includes(c.lifecycle)" @click="testAdapter(c.id)">隔离测试</button>
+                <button v-if="c.lifecycle === 'pending_approval'" class="primary" @click="integrateCand(c.id)">批准接入</button>
+              </template>
               <button class="ghost" v-if="c.lifecycle !== 'archived'" @click="archiveCand(c.id)">归档</button>
             </div>
           </div>
-        </div>
-        <div v-if="report" class="card">
-          <div class="row spread"><b>评估报告</b><button class="ghost" @click="report = null">关闭</button></div>
-          <p>建议 <b>{{ report.recommendation }}</b>（置信度 {{ report.confidence }}）—— {{ report.reason }}</p>
-          <details>
-            <summary>十二维评估与证据（verified 与 inferred 分级）</summary>
-            <pre class="result">{{ JSON.stringify({ 维度: report.dimensions_json, 证据: report.evidence_json, 同类仓: report.peers_json }, null, 2) }}</pre>
-          </details>
+          <EvaluationReport v-if="!c.evaluating && report?.candidate_id === c.id && report.id === c.report_id" :report="report" />
         </div>
         <div v-if="draft" class="card">
           <div class="row spread"><b>适配草稿（须人工审阅后才可隔离测试）</b><button class="ghost" @click="draft = null">关闭</button></div>
@@ -926,6 +1080,8 @@ main { flex: 1; min-width: 0; padding: 28px 36px; max-width: 1080px; margin: 0 a
 .conv-item.cur { background: rgba(49,110,243,.08); }
 .conv-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-input textarea { flex: 1; resize: none; }
+.followup { color: var(--accent); font-size: 13px; }
+.followup span { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .task-bub { align-self: flex-start; width: 82%; background: var(--card); border: 1px solid var(--line);
             border-left: 3px solid var(--accent); border-radius: 10px; padding: 10px 14px; }
 .task-goal { font-weight: 600; margin: 4px 0; }
@@ -963,6 +1119,11 @@ button { border: 1px solid var(--line); background: var(--card); color: var(--te
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button.ghost { border-color: transparent; color: var(--dim); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 10px; }
+.cand, .form-error { overflow-wrap: anywhere; }
+.form-error { color: var(--err); }
+.cand .row, .cand-actions { flex-wrap: wrap; }
+.cand-actions { display: flex; gap: 6px; }
+.cand-form input { flex: 1; min-width: 0; }
 .card.running { border-color: var(--run); }
 .task-row { display: flex; gap: 10px; align-items: center; cursor: pointer; }
 .goal { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

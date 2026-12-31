@@ -63,9 +63,9 @@ def test_budget_breaker():
 def test_classifier_full_labels(monkeypatch):
     """LLM 兜底分类器输出全标签集内的意图被接受"""
     monkeypatch.setattr(core.provider, "available", lambda: True)
-    monkeypatch.setattr(core.provider, "chat", lambda *a, **k: "deep_research")
+    monkeypatch.setattr(core.provider, "chat_with_usage", lambda *a, **k: ("deep_research", 10))
     assert classify("帮我全面摸一下 MCP 现在啥样") == "deep_research"
-    monkeypatch.setattr(core.provider, "chat", lambda *a, **k: "乱写的")
+    monkeypatch.setattr(core.provider, "chat_with_usage", lambda *a, **k: ("乱写的", 10))
     assert classify("随便一句话") == "chat"  # 集合外回落 chat
 
 

@@ -1,7 +1,7 @@
 # 发现与评估 API（Stage 2）：候选看板 / 评估 / 草稿 / 隔离测试 / 接入 / 版本 / 巡检
 import json
-import time
 import re
+import time
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 
@@ -17,27 +17,28 @@ router = APIRouter(tags=["discovery"])
 @router.post("/candidates")
 def submit_candidate(body: dict, bg: BackgroundTasks) -> dict:
     """提交仓库链接：登记候选（幂等）→ 后台跑评估流水线"""
-    url = str(body.get("repo_url") or "").strip().rstrip("/")
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url):
+    url = pipeline.repo_address(str(body.get("repo_url") or ""))
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}", url) or url.lower().endswith(".git"):
         raise HTTPException(422, "需要 https://github.com/<owner>/<repo> 链接")
     conn = connect()
     try:
         cid = pipeline.register_candidate(conn, url, trigger="user")
+        if conn.execute("SELECT lifecycle FROM candidates WHERE id=?", (cid,)).fetchone()[0] == lifecycle.ARCHIVED:
+            raise HTTPException(409, "候选已归档，未启动评估")
+        if not pipeline.reserve_evaluation(cid):
+            return {"id": cid, "started": False}
         bg.add_task(_run_evaluate, cid)
-        return {"id": cid}
+        return {"id": cid, "started": True}
     finally:
         conn.close()
 
 
 async def _run_evaluate(cid: int) -> None:
-    conn = connect()
     try:
-        await pipeline.evaluate(conn, cid)
-    except Exception as e:
-        log.exception("候选 %s 评估失败", cid)
-        _record_lesson(cid, "evaluate", str(e))
-    finally:
-        conn.close()
+        await pipeline.evaluate(None, cid, reserved=True)
+    except Exception as exc:
+        log.error("候选 %s 评估失败（%s）", cid, type(exc).__name__)
+        _record_lesson(cid, "evaluate", "评估未完成，请核对网络与工具状态后重试")
 
 
 def _record_lesson(cid: int, stage: str, reason: str) -> None:
@@ -58,11 +59,11 @@ def list_candidates() -> list[dict]:
     conn = connect()
     try:
         rows = conn.execute(
-            "SELECT c.*, (SELECT recommendation FROM evaluation_reports r "
-            "  WHERE r.candidate_id=c.id ORDER BY r.id DESC LIMIT 1) AS recommendation "
-            "FROM candidates c ORDER BY c.updated_at DESC"
+            "SELECT c.*, r.id AS report_id, r.recommendation FROM candidates c "
+            "LEFT JOIN evaluation_reports r ON r.id=(SELECT MAX(id) FROM evaluation_reports "
+            "WHERE candidate_id=c.id) ORDER BY c.updated_at DESC, c.id DESC"
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r, evaluating=pipeline.is_evaluating(r["id"])) for r in rows]
     finally:
         conn.close()
 
@@ -144,12 +145,12 @@ def archive_candidate(cid: int, body: dict | None = None) -> dict:
         cand = conn.execute("SELECT lifecycle FROM candidates WHERE id=?", (cid,)).fetchone()
         if not cand:
             raise HTTPException(404, "候选不存在")
+        if cand[0] == lifecycle.ARCHIVED:
+            return {"ok": True}
         try:
             pipeline.advance(conn, cid, lifecycle.ARCHIVED)
         except lifecycle.IllegalLifecycle:
-            with tx(conn):
-                conn.execute("UPDATE candidates SET lifecycle=?, updated_at=? WHERE id=?",
-                             (lifecycle.ARCHIVED, int(time.time()), cid))
+            raise HTTPException(409, "候选状态已改变，请刷新后重试") from None
         if body and body.get("reason"):
             with tx(conn):
                 conn.execute(
@@ -216,8 +217,8 @@ def get_watchlist() -> list[dict]:
 
 @router.post("/watchlist")
 def add_watch(body: dict) -> dict:
-    url = str(body.get("repo_url") or "").strip().rstrip("/")
-    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", url):
+    url = pipeline.repo_address(str(body.get("repo_url") or ""))
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}", url) or url.lower().endswith(".git"):
         raise HTTPException(422, "需要 GitHub 仓库链接")
     conn = connect()
     try:

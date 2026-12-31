@@ -33,7 +33,7 @@ def repo_urls(goal: str) -> list[str]:
 # 交付终检标准（P0 质量门）：只验对外产出内容的三类意图；确定性 L0 能力零成本不验
 DELIVERY_VERIFY = {
     "report": "报告结论必须有素材支撑、来源标注真实、无编造内容；摘要忠实呈现要点",
-    "deep_research": "报告内容与引用来源一致，来源真实可核验，无编造；中文表达通顺",
+    "deep_research": "仅核对调研摘要和引用列表的一致性，检查中文表达是否通顺",
     "hot_news": "榜单条目与输入素材一致，无编造新闻，中文标题/摘要忠实原文",
 }
 
@@ -50,8 +50,8 @@ TEMPLATES = {
 }
 
 
-def classify(goal: str, *, scheduled: bool = False) -> str:
-    """意图分类：先用确定性规则（快且零成本），LLM 可用且规则未命中时再问模型"""
+def _rule_intent(goal: str, scheduled: bool) -> str | None:
+    """先尝试确定性规则，只有未命中的输入才请求模型。"""
     if re.match(r"^(帮我|请)?统计(一下)?(这段文本的|文本的)?(字数|字符数|行数|词频|文本)?[:：]", goal):
         return "text_stats"
     if re.match(r"^(平台改进|平台需求|改进 Aster)[:：]", goal):
@@ -117,9 +117,22 @@ def classify(goal: str, *, scheduled: bool = False) -> str:
         return "hot_news"
     if re.search(r"统计|字数|行数|词频", goal) and len(goal) < 60:
         return "text_stats"
+    return None
+
+
+def classify(goal: str, *, scheduled: bool = False) -> str:
+    return classify_with_usage(goal, scheduled=scheduled)[0]
+
+
+def classify_with_usage(goal: str, *, scheduled: bool = False) -> tuple[str, int]:
+    """建任务之前的推理也消耗额度，调用方在任务入库时一并记账。"""
+    intent = _rule_intent(goal, scheduled)
+    if intent:
+        return intent, 0
+    used = 0
     if provider.available():
         try:
-            answer = provider.chat(
+            answer, used = provider.chat_with_usage(
                 [{"role": "user", "content": goal}],
                 system=(
                     "你是任务意图分类器。只输出以下标签之一，不要解释：\n"
@@ -141,26 +154,27 @@ def classify(goal: str, *, scheduled: bool = False) -> str:
             if label in ("repo_analysis", "repo_quality", "text_stats", "hot_news",
                          "report", "deep_research", "mem0_add", "mem0_search",
                          "browser", "planned", "gap", "platform", "chat"):
-                return label
+                return label, used
         except codex_cli.CodexError:
             raise
         except Exception as e:  # 兼容旧模型的回退策略
             log.warning("意图分类模型调用失败，回落 chat: %s", e)
-    return "chat"
+    return "chat", used
 
 
 def create_task(conn: sqlite3.Connection, goal: str, project_id=None) -> int:
-    return create_task_with_intent(conn, goal, classify(goal), project_id)
+    intent, used = classify_with_usage(goal)
+    return create_task_with_intent(conn, goal, intent, project_id, initial_tokens=used)
 
 
 def create_task_with_intent(conn: sqlite3.Connection, goal: str, intent: str,
-                            project_id=None) -> int:
+                            project_id=None, *, initial_tokens=0) -> int:
     now = int(time.time())
     with tx(conn):
         cur = conn.execute(
-            "INSERT INTO tasks(goal, intent, status, project_id, created_at, updated_at) "
-            "VALUES(?,?,?,?,?,?)",
-            (goal.strip(), intent, tsm.PENDING, project_id, now, now),
+            "INSERT INTO tasks(goal, intent, status, project_id, created_at, updated_at, tokens_used) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (goal.strip(), intent, tsm.PENDING, project_id, now, now, initial_tokens),
         )
         task_id = cur.lastrowid
         # 规划：Phase 1 即固定单步（能力型）或零步（chat 型）
@@ -225,8 +239,7 @@ def _await_approval(conn, task_id, reason):
         conn.execute("BEGIN IMMEDIATE")
         if _cancel_requested(conn, task_id):
             return _fail(conn, task_id, "已取消")
-        if conn.execute("SELECT 1 FROM tool_calls WHERE task_id=? AND status IN ('timeout','rejected') AND id=(SELECT max(id) FROM tool_calls WHERE task_id=?)",
-                        (task_id, task_id)).fetchone():
+        if not gateway.has_pending(conn, task_id):
             return _fail(conn, task_id, "执行已被拒绝或审批超时")
         conn.execute("UPDATE tasks SET status='awaiting_user',error=?,updated_at=? WHERE id=?",
                      (reason, int(time.time()), task_id))
@@ -292,14 +305,14 @@ async def _execute_locked(task_id: int) -> None:
         if intent in ("schedule", "alarm", "todo_add", "todo_list", "gap"):
             return _fail(conn, task_id, "该请求需要通过对话入口确认，未执行任何操作")
 
-        # 报告型：GLM 按结构化模板生成报告并落盘 data/reports/（进程内伪能力）
+        # 展示摘要和完整下载件分开处理，只有完整正文经评审才能标记通过。
         if intent == "report":
             _set_status(conn, task_id, tsm.EXECUTING)
             materials = re.sub(r"^(帮我|请)?(用|把|将|根据|基于)?(.{0,12}?)?(调研|生成|输出|写)(一份|一个)?(.{0,8}?)报告[:：，,\s]*", "", task["goal"]).strip() or task["goal"]
             try:
                 md, used = await asyncio.to_thread(_make_report, task["goal"], materials)
                 _add_usage(conn, task_id, tokens=used)
-                if _stop_requested(conn, task_id):
+                if _stop_requested(conn, task_id, finishing=True):
                     return
                 from ..config import DATA_DIR
                 rp = DATA_DIR / "reports"
@@ -309,16 +322,10 @@ async def _execute_locked(task_id: int) -> None:
                 _set_status(conn, task_id, tsm.VERIFYING)
                 if len(md) > 200:
                     summary = f"{md[:1200]}\n\n（完整报告见下载件）"
-                    # 交付终检（P0 质量门）+ 质量报告落库（QA §B）
-                    verdict, reason = "未适用", ""
-                    if provider.available():
-                        gate = await asyncio.to_thread(
-                            _llm_verify, conn, task_id, DELIVERY_VERIFY["report"], task["goal"],
-                            {"summary": summary[:3000]})
-                        verdict = "通过" if gate.ok else "未通过"
-                        reason = "" if gate.ok else (gate.error or "质量存疑")
-                        summary += ("\n\n✓ 已通过独立评审（结论有据/来源可核验/无编造）" if gate.ok
-                                    else f"\n\n⚠ 交付终检未通过：{reason}（结果保留供人工核验）")
+                    verdict, reason = await asyncio.to_thread(
+                        _delivery_review, conn, task_id, intent, task["goal"], {"report": md})
+                    summary += ("\n\n✓ 全文已通过模型评审，外部事实仍需核实。" if verdict == "通过"
+                                else "\n\n⚠ 全文尚未通过评审，请核对下载件。")
                     _write_quality(conn, task_id, {"type": "report", "交付终检": verdict,
                                                    "长度校验": True, "gate_reason": reason})
                     _finish(conn, task_id, summary=summary, ref=str(path), partial=reason)
@@ -337,7 +344,7 @@ async def _execute_locked(task_id: int) -> None:
             goal = task["goal"]
             injection = "" if provider.codex_test() else memory_svc.context_injection(conn, goal)
             try:
-                if provider.available():
+                if await asyncio.to_thread(provider.available):
                     answer, used = await asyncio.to_thread(provider.chat_with_usage,
                         [{"role": "user", "content": goal}],
                         system=("你是 Aster，一个务实、诚实的任务助手。"
@@ -382,7 +389,7 @@ async def _execute_locked(task_id: int) -> None:
             query = re.sub(r"^(帮我|请)?(把|将|用)?.{0,12}?(热点|新闻)?(整理|汇总|生成|做成)(成)?(一份)?(今日|今天|行业|AI)?(热点)?日报", "", task["goal"]).strip("，,。：: ")
             # HN 是英文源：方向词交 LLM 提取纯主题检索词（不带任务语义）
             topic_cn = query or "科技热点"
-            if query and provider.available():
+            if query and await asyncio.to_thread(provider.available):
                 try:
                     q = (await asyncio.to_thread(_task_chat, conn, task_id,
                         [{"role": "user", "content": task["goal"]}],
@@ -445,7 +452,7 @@ async def _execute_locked(task_id: int) -> None:
             _add_usage(conn, task_id, usd=cost)
         if _stop_requested(conn, task_id):
             return
-        if intent == "hot_news" and provider.available():
+        if intent == "hot_news" and await asyncio.to_thread(provider.available):
             result.output = await _prefetch_pages(conn, task_id, result.output)
             if _stop_requested(conn, task_id):
                 return
@@ -457,17 +464,15 @@ async def _execute_locked(task_id: int) -> None:
         sources = result.output.get("sources") or []
         verdict, reason = "未适用", ""
         if intent in DELIVERY_VERIFY:
-            if provider.available():
-                gate = await asyncio.to_thread(_llm_verify, conn, task_id, DELIVERY_VERIFY[intent],
-                                               task["goal"], {"summary": summary[:3000], "sources": sources})
-                verdict = "通过" if gate.ok else "未通过"
-                reason = "" if gate.ok else gate.error
-            else:
-                verdict = "未执行"
-                reason = "未配置模型，仅提供原始结果，未经模型复核"
+            verdict, reason = await asyncio.to_thread(
+                _delivery_review, conn, task_id, intent, task["goal"], {"summary": summary, "sources": sources})
         ref = result.output["report_path"] if intent == "deep_research" else result.output_path
-        _write_quality(conn, task_id, {"type": "capability", "结构校验": True, "交付终检": verdict,
-                                       "evidence_sources": len(sources), "gate_reason": reason})
+        quality = {"type": "capability", "结构校验": True, "交付终检": verdict,
+                   "evidence_sources": len(sources), "gate_reason": reason}
+        if intent == "deep_research" and verdict != "未执行":
+            quality["评审范围"] = "调研摘要和引用列表，不含报告全文"
+            summary += "\n模型仅评审调研摘要和引用列表，报告全文请自行核验。"
+        _write_quality(conn, task_id, quality)
         _finish(conn, task_id, summary=summary, ref=ref, partial=reason)
     except Exception as exc:
         if isinstance(exc, codex_cli.CodexError):
@@ -666,14 +671,33 @@ def _llm_task(conn: sqlite3.Connection, task_id: int, payload: dict) -> "runner.
         return RunResult(False, 0, {}, f"文本加工失败：{e}")
 
 
+def _delivery_review(conn, task_id, intent, goal, outputs):
+    """在工作线程完成登录探测与评审，不能阻塞用户取消任务。"""
+    reason = _budget_exceeded(conn, task_id)
+    if reason:
+        return "未执行", reason
+    if not provider.available():
+        return "未执行", "未配置模型或模型已停用，仅提供原始结果，未经模型复核"
+    gate = _llm_verify(conn, task_id, DELIVERY_VERIFY[intent], goal, outputs)
+    if not gate.output:
+        return "未执行", gate.error or "未获得完整评审结果"
+    if not gate.ok:
+        return "未通过", gate.error or "模型评审未通过"
+    return "通过", ""
+
+
 def _llm_verify(conn: sqlite3.Connection, task_id: int, criteria: str,
                 goal: str, outputs: dict) -> "runner.RunResult":
     """评审步（PRD §7.5）：LLM 按预设标准独立检查，不通过即失败——不伪装成功"""
     from ..runtime.runner import RunResult
     try:
+        # 截断会让模型给没看到的内容背书，超出输入上限时明确保留待核对的结果。
+        material = json.dumps(outputs, ensure_ascii=False)
+        if len(material) > 16000:
+            return RunResult(False, 4, {}, "评审材料超过 16000 字符，未执行完整评审")
         raw, used = provider.chat_with_usage(
             [{"role": "user",
-              "content": f"目标：{goal}\n上游产出：{json.dumps(outputs, ensure_ascii=False)[:6000]}"}],
+              "content": f"目标：{goal}\n上游产出：{material}"}],
             system=f"你是独立评审。按标准判断产出是否合格：{criteria}\n"
                    f'只输出 JSON：{{"pass": true/false, "reason": "理由"}}',
             max_tokens=300,

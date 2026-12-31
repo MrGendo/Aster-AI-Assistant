@@ -2,6 +2,7 @@
 import json
 import re
 import time
+from contextlib import closing
 
 from fastapi import APIRouter, BackgroundTasks
 
@@ -62,6 +63,13 @@ def _todo_list() -> str:
     return "进行中待办：\n" + "\n".join(lines) + more + (f"\n已完成 {done_n} 条" if done_n else "")
 
 
+def _receipt(cid, message, reply):
+    with closing(connect()) as conn:
+        cid = chat_svc.get_or_create(conn, cid)
+        chat_svc.record_pair(conn, cid, message, reply, roles=("local_user", "local_reply"))
+    return {"type": "todo", "reply": reply, "conversation_id": cid}
+
+
 @router.post("/chat")
 def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
     message = body.get("message")
@@ -74,18 +82,29 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
 
     # 任务型输入（链接/热点/统计/记忆/规划等）照旧走任务链
     # 明确要求对话时直接带入会话历史，避免把追问误判为新任务或重复请求模型。
-    if message.startswith(("对话：", "对话:")):
+    used = 0
+    target = None
+    if "followup_id" in body:
+        tid = body["followup_id"]
+        if not conversation_id or type(tid) is not int or not 0 < tid < 2**63:
+            return {"type": "error", "error": "追问需要有效的会话和任务编号"}
+        with closing(connect()) as conn:
+            target = chat_svc.followup_context(conn, conversation_id, tid)
+        if not target:
+            return {"type": "error", "error": "当前会话没有该任务的可用结果"}
+        intent = "chat"
+    elif message.startswith(("对话：", "对话:")):
         message = message[3:].strip()
         if not message:
             return {"type": "error", "error": "请在对话前缀后填写消息"}
         intent = "chat"
     else:
-        intent = orchestrator.classify(message)
+        intent, used = orchestrator.classify_with_usage(message)
     # 待办是轻量 DB 操作，不走任务机：直接执行并回执（不产生任务噪音）
     if intent == "todo_add":
-        return {"type": "todo", "reply": _todo_add(message)}
+        return _receipt(conversation_id, message, _todo_add(message))
     if intent == "todo_list":
-        return {"type": "todo", "reply": _todo_list()}
+        return _receipt(conversation_id, message, _todo_list())
     # 闹钟/定时任务：同样轻量，建调度后回执（时间没解析出来时引导用户补时间）
     if intent in ("alarm", "schedule"):
         from .. import scheduler as job_sched
@@ -102,14 +121,14 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         nxt = (f"，下次 {time.strftime('%m-%d %H:%M', time.localtime(row['next_run_at']))}"
                if row["next_run_at"] else "")
         label = "闹钟已设" if kind == "alarm" else "定时任务已建"
-        return {"type": "todo", "reply": f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）"}
+        return _receipt(conversation_id, message, f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）")
     if intent != "chat":
         # 一次分类即确定入口，缺口检索留给后台进化任务，避免重复模型调用。
         intent = {"gap": "evolve", "platform": "self_improve"}.get(intent, intent)
         conn = connect()
         try:
             cid = chat_svc.get_or_create(conn, conversation_id)
-            task_id = orchestrator.create_task_with_intent(conn, message, intent)
+            task_id = orchestrator.create_task_with_intent(conn, message, intent, initial_tokens=used)
             chat_svc.record_task(conn, cid, message, task_id)
         finally:
             conn.close()
@@ -121,9 +140,9 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
 
     conn = connect()
     try:
-        cid = chat_svc.get_or_create(conn, conversation_id)
+        cid = conversation_id if target else chat_svc.get_or_create(conn, conversation_id)
         try:
-            reply = chat_svc.converse(conn, cid, message)
+            reply = chat_svc.converse(conn, cid, message, target)
         except RuntimeError as exc:
             return {"type": "error", "error": str(exc), "conversation_id": cid}
         return {"type": "chat", "conversation_id": cid, "reply": reply}

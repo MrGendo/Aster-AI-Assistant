@@ -162,8 +162,10 @@ async def run_plan(conn, task):
                 return core._fail(conn, tid, str(exc))
             steps = planner.validate_plan({"steps": plan}, conn)
         else:
-            if core.provider.codex_test() and not core.provider.available():
-                return core._fail(conn, tid, "无法生成计划。" + core.provider.public_config()["reason"])
+            if core.provider.codex_test():
+                model = await asyncio.to_thread(core.provider.public_config)
+                if not model["ready"]:
+                    return core._fail(conn, tid, "无法生成计划。" + model["reason"])
             steps = await asyncio.to_thread(planner.make_plan, conn, goal, tid)
             if core._stop_requested(conn, tid):
                 return

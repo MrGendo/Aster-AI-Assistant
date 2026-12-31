@@ -93,6 +93,12 @@ def cancel_task(task_id: int) -> dict:
         conn.close()
 
 
+def _clear_steps(conn, task_id):
+    """解绑旧步骤，保留各次执行的运行记录和任务关联。"""
+    conn.execute("UPDATE runs SET step_id=NULL WHERE task_id=?", (task_id,))
+    conn.execute("DELETE FROM task_steps WHERE task_id=?", (task_id,))
+
+
 @router.post("/tasks/{task_id}/retry")
 def retry_task(task_id: int, bg: BackgroundTasks) -> dict:
     conn = connect()
@@ -113,8 +119,7 @@ def retry_task(task_id: int, bg: BackgroundTasks) -> dict:
                 conn.execute("UPDATE task_steps SET status='pending',error=NULL,finished_at=NULL "
                              "WHERE task_id=? AND status IN ('running','failed','skipped')", (task_id,))
             elif not resume:
-                conn.execute("UPDATE runs SET step_id=NULL WHERE task_id=?", (task_id,))
-                conn.execute("DELETE FROM task_steps WHERE task_id=?", (task_id,))
+                _clear_steps(conn, task_id)
                 conn.execute("UPDATE tasks SET plan_json=NULL WHERE id=?", (task_id,))
                 if row["intent"] in orchestrator.TEMPLATES:
                     name = orchestrator.TEMPLATES[row["intent"]]
@@ -189,21 +194,24 @@ def patch_task(task_id: int, body: dict) -> dict:
         raise HTTPException(422, "goal 必须是 1 至 4000 字的文本")
     conn = connect()
     try:
-        row = conn.execute("SELECT status,intent FROM tasks WHERE id=?", (task_id,)).fetchone()
+        row = conn.execute("SELECT status,intent,goal FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "任务不存在")
         if row["intent"] in ("self_improve", "platform", "evolve"):
             raise HTTPException(409, "已有进化记录须保留原目标，请新建任务")
         if row["status"] not in ("failed", "partial", "cancelled", "awaiting_user"):
             raise HTTPException(409, "只可编辑可重试的任务")
-        intent = orchestrator.classify(goal)
+        intent, tokens = orchestrator.classify_with_usage(goal)
         with conn:
-            changed = conn.execute("UPDATE tasks SET goal=?,intent=?,status='cancelled',plan_json=NULL,"
+            changed = conn.execute("UPDATE tasks SET goal=?,intent=?,tokens_used=tokens_used+?,"
+                                   "status='cancelled',plan_json=NULL,"
                                    "result_ref=NULL,result_summary=NULL,error=NULL,quality_json=NULL,updated_at=? "
-                                   "WHERE id=? AND status=?", (goal, intent, int(time.time()), task_id, row["status"]))
+                                   "WHERE id=? AND status=? AND goal=?",
+                                   (goal, intent, tokens, int(time.time()), task_id, row["status"], row["goal"]))
             if not changed.rowcount:
                 raise HTTPException(409, "任务已变化，请刷新")
             gateway.invalidate(conn, task_id)
+            _clear_steps(conn, task_id)
         return {"ok": True}
     finally:
         conn.close()

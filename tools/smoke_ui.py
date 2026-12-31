@@ -18,6 +18,8 @@ def check(page, url):
     page.on("pageerror", lambda err: errors.append(str(err)))
     page.set_default_timeout(12000)
     page.goto(url)
+    # 首次查询临时失败后必须恢复同一张任务卡，不能诱导重复执行。
+    page.route("**/api/tasks/1", lambda route: route.fulfill(status=503, json={"detail": "暂时不可用"}), times=1)
     page.get_by_role("button", name="统计文本字数").click()
     page.get_by_role("button", name="发送", exact=True).click()
     page.get_by_text("已完成", exact=True).first.wait_for()
@@ -26,7 +28,27 @@ def check(page, url):
     assert json.loads(dl.value.path().read_text())["chars"] == len("今天完成了两个任务。")
     page.reload()
     page.get_by_text("已完成", exact=True).first.wait_for()
+    page.get_by_role("button", name="任务中心").click()
+    page.locator(".select-all-row input").check()
+    page.get_by_role("button", name="批量删除").wait_for()
+    page.get_by_placeholder("关键词搜索目标/结果/错误").fill("不在当前结果的任务")
+    page.get_by_role("button", name="搜索", exact=True).click()
+    page.get_by_role("button", name="批量删除").wait_for(state="hidden")
+    page.get_by_role("button", name="首页").click()
+    page.get_by_role("button", name="详情").click()
+    page.get_by_text("查看完整结果", exact=True).wait_for()
+    assert not page.locator(".select-all-row").count()
+    page.get_by_role("button", name="首页").click()
     box = page.get_by_label("任务或消息")
+    box.fill("待办：核对本地回执")
+    box.press("Enter")
+    page.get_by_text("已记待办：核对本地回执", exact=True).wait_for()
+    page.get_by_role("button", name="新对话").click()
+    page.get_by_role("button", name="历史会话").click()
+    page.locator(".conv-title").first.click()
+    page.get_by_role("button", name="下载产物").wait_for()
+    page.get_by_text("已记待办：核对本地回执", exact=True).wait_for()
+    assert not page.get_by_role("button", name="追问").count()
     box.fill("深度调研：测试人工确认")
     box.press("Enter")
     page.get_by_text("等待确认", exact=True).first.wait_for()
@@ -65,7 +87,102 @@ def check_switch(page, url):
         page.get_by_role("button", name="启用 Codex 测试").click()
         page.get_by_role("button", name="切换至离线").wait_for()
         assert page.request.get(url + "/api/system/status").json()["provider_ready"]
+    check_one_time(page, url)
+    check_candidates(page, url)
+    check_history(page, url)
     assert not errors, errors
+
+
+def check_one_time(page, url):
+    # 领取后不能再次开启，过期的提醒也不能误标为已完成。
+    row = {"kind": "alarm", "enabled": 0, "trigger_json": json.dumps({"type": "date", "run_at": 1})}
+    page.route("**/api/schedules", lambda r: r.fulfill(json=[
+        dict(row, id=1, last_run_at=2, goal="领取过的提醒"),
+        dict(row, id=2, last_run_at=None, goal="过期提醒")]))
+    page.get_by_role("button", name="定时", exact=True).click()
+    page.get_by_text("已触发，请核对结果").wait_for()
+    page.get_by_text("已过期", exact=True).wait_for()
+    assert not page.get_by_role("button", name="启用", exact=True).count()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.unroute("**/api/schedules")
+
+
+def check_candidates(page, url):
+    # 只使用合成快照，不能在 CI 中发起仓库抓取、评分或模型调用。
+    repo = "https://github.com/demo/example"
+    row = {"id": 7, "repo_url": repo, "lifecycle": "compared", "recommendation": "test", "report_id": 8}
+    report = {"id": 8, "candidate_id": 7, "reason": "可先试用", "confidence": 0.7,
+              "dimensions_json": {"部署成本": "需核查"}, "evidence_json": {
+                  "sources": [{"url": repo, "commit": "a" * 40, "test_files": 4, "languages": "Python",
+                               "manifests": ["pyproject.toml"], "license_files": ["LICENSE"]}],
+                  "missing": ["https://github.com/demo/missing"], "inferred": ["可能适用"]}}
+    page.route("**/api/candidates", lambda r: r.fulfill(json=[row]) if r.request.method == "GET"
+               else r.fulfill(status=422, json={"detail": "请使用公开仓库地址"}))
+    page.route("**/api/candidates/7/report", lambda r: r.fulfill(json=report))
+    page.goto(url)
+    page.get_by_role("button", name="发现与评估").click()
+    box = page.get_by_label("公开仓库地址")
+    box.fill("bad")
+    box.press("Enter")
+    page.get_by_text("请使用公开仓库地址", exact=True).wait_for()
+    assert box.input_value() == "bad"
+    page.get_by_role("button", name="查看报告").click()
+    assert not page.get_by_role("button", name="生成适配草稿").count()
+    assert page.locator(".evaluation a").get_attribute("href") == repo + "/tree/" + "a" * 40
+    page.get_by_text("测试相关文件 4 个，未运行测试").wait_for()
+    page.get_by_text("模型判断 · 自评置信度 70%").click()
+    page.get_by_text("未经核实 · 可能适用").wait_for()
+    for width in (1280, 390):
+        page.set_viewport_size({"width": width, "height": 800})
+        assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.get_by_role("button", name="收起报告").click()
+    assert not page.locator(".evaluation").count()
+    page.unroute("**/api/candidates")
+    page.unroute("**/api/candidates/7/report")
+
+
+def check_history(page, url):
+    # 合成历史覆盖早期任务、失败用量和步骤切换。追问只核对请求内容，不能触发推理。
+    page.route("**/api/chat/latest", lambda r: r.fulfill(json={
+        "conversation_id": 9, "messages": [{"role": "task", "id": i} for i in (61, 62, 63)]}))
+    page.route("**/api/tasks/61", lambda r: r.fulfill(json={
+        "id": 61, "status": "completed", "goal": "统计两段", "result_summary": "2 和 4"}))
+    page.route("**/api/tasks/62", lambda r: r.fulfill(json={
+        "id": 62, "status": "failed", "goal": "校验", "tokens_used": 123,
+        "steps": [{"id": 81, "seq": 1, "step_desc": "文本统计", "status": "done"},
+                  {"id": 82, "seq": 2, "step_desc": "独立评审", "status": "failed"}]}))
+    page.route("**/api/tasks/63", lambda r: r.fulfill(status=404, json={"detail": "任务不存在"}))
+    page.route("**/api/chat", lambda r: r.fulfill(json={"type": "chat", "conversation_id": 9, "reply": "相差 2"}))
+    page.goto(url)
+    page.get_by_text("任务已不可用", exact=True).wait_for()
+    assert not page.locator(".task-bub").filter(has_text="任务已不可用").get_by_role("button").count()
+    box = page.get_by_label("任务或消息")
+    draft = "两段字数相差多少？"
+    box.fill(draft)
+    page.get_by_role("button", name="追问", exact=True).click()
+    assert box.input_value() == draft
+    page.get_by_role("button", name="取消追问").click()
+    assert box.input_value() == draft
+    page.get_by_role("button", name="追问", exact=True).click()
+    with page.expect_request(url + "/api/chat") as request:
+        box.press("Enter")
+    assert request.value.post_data_json == {"conversation_id": 9, "message": draft, "followup_id": 61}
+    page.get_by_text("相差 2", exact=True).wait_for()
+    page.get_by_text("任务累计 123 token", exact=True).wait_for()
+    page.get_by_role("button", name="详情").last.click()
+    page.get_by_text("123 token", exact=True).wait_for()
+    page.route("**/api/steps/81/io", lambda r: r.fulfill(json={"id": 81, "input": "第一步材料"}))
+    pending = []
+    page.route("**/api/steps/82/io", lambda r: pending.append(r))
+    page.locator(".dag-head").click()
+    page.locator(".dag-node").filter(has_text="文本统计").click()
+    page.get_by_text("第一步材料", exact=True).wait_for()
+    with page.expect_request(url + "/api/steps/82/io"):
+        page.locator(".trace-step").last.click()
+    page.get_by_text("正在读取输入输出…").wait_for()
+    assert not page.get_by_text("第一步材料").count()
+    pending[0].fulfill(json={"id": 82, "input": "第二步材料"})
+    page.get_by_text("第二步材料", exact=True).wait_for()
 
 
 def run(codex=False):
@@ -104,9 +221,9 @@ def run(codex=False):
                 browser.close()
             if codex:
                 assert not (Path(temp) / "inference").exists()
-                print("浏览器验收通过，已核对桌面和窄屏的测试示例、离线切换与恢复，未执行推理。")
+                print("浏览器验收通过，已核对测试示例、离线切换、一次性提醒、评估证据、追问请求、失败用量和步骤详情，未执行推理。")
             else:
-                print("浏览器验收通过，已核对统计、下载、会话恢复、审批前取消、人工提案和窄屏布局。")
+                print("浏览器验收通过，已核对统计、下载、自动重试、会话恢复、搜索与详情、审批前取消、人工提案和窄屏布局。")
         finally:
             server.terminate()
             server.wait(timeout=10)

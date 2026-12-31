@@ -44,6 +44,8 @@ def generate(conn, candidate_id: int) -> dict:
         (candidate_id,),
     ).fetchone()
     facts = json.loads(report["evidence_json"]) if report else {}
+    if "sources" in facts and not facts["sources"]:
+        return {"ok": False, "error": "最近一次评估缺少主仓快照，请先重新评估"}
 
     if not provider.available():
         return {"ok": False, "error": "未配置模型，不能生成适配草稿"}

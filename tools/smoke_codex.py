@@ -69,7 +69,8 @@ def check():
         print(f"计划、并行工具、汇总、独立评审、审计与产物通过。{summary}", flush=True)
         if len(usage) < 5:
             followup = client.post("/api/chat", json={"conversation_id": result["conversation_id"],
-                                   "message": "对话：上一条任务里，两段的字符数之差是多少？只回答一个阿拉伯数字。"}).json()
+                                   "followup_id": result["id"],
+                                   "message": "这两段的字符数之差是多少？只回答一个阿拉伯数字。"}).json()
             assert followup["type"] == "chat" and followup["reply"].strip() == "2", followup.get("error")
             print("会话追问通过。", flush=True)
         else:

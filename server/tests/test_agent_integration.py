@@ -138,7 +138,7 @@ def test_candidate_cannot_bypass_review(client):
 
 
 def test_self_improve_disabled_even_for_restored_tasks(client, monkeypatch):
-    monkeypatch.setattr(core, "classify", lambda goal: "platform")
+    monkeypatch.setattr(core, "classify_with_usage", lambda goal: ("platform", 10))
     monkeypatch.setenv("ASTER_ENABLE_SELF_IMPROVE", "1")
     task = client.post("/api/chat", json={"message": "调整界面"}).json()
     assert task["type"] == "task" and "未修改代码" in client.get(f"/api/tasks/{task['id']}").json()["result_summary"]
