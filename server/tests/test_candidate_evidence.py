@@ -28,6 +28,8 @@ def model_report():
 
 @pytest.fixture
 def candidate(database, monkeypatch):
+    # 每个测试的临时数据库都从同一 ID 起步，断言中断也不能污染下一个数据库。
+    monkeypatch.setattr(pipeline, "_evaluating", set())
     monkeypatch.setattr(pipeline, "_collect_facts", snapshot)
     monkeypatch.setattr(pipeline.gh, "search_repos", lambda *_: [])
     monkeypatch.setattr(pipeline.provider, "available", lambda: True)
@@ -98,6 +100,13 @@ def test_archive_during_collection_wins(database, candidate, monkeypatch):
     assert "已归档" in asyncio.run(pipeline.evaluate(database, candidate))["error"]
     row = discovery.list_candidates()[0]
     assert row["lifecycle"] == "archived" and row["report_id"] is None
+
+
+def test_old_address_variants_share_first_candidate(candidate, database):
+    with database:
+        database.execute("UPDATE candidates SET repo_url=? WHERE id=?", ("https://github.com/Demo/Main.GIT/", candidate))
+    assert pipeline.register_candidate(database, URL) == candidate
+    assert len(discovery.list_candidates()) == 1
 
 
 def test_duplicate_submission_is_coalesced(candidate, database):

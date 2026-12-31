@@ -49,8 +49,12 @@ def register_candidate(conn, repo_url: str, trigger="user", trigger_ref=None,
     with tx(conn):
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT id FROM candidates WHERE repo_url = ? COLLATE NOCASE "
-                           "OR repo_url = ? COLLATE NOCASE ORDER BY id LIMIT 1", (url, url + ".git")).fetchone()
+        # GitHub 仓库地址限 ASCII。显式统一大小写，避免不同 SQLite 版本将 OR
+        # 重写成 IN 时误用区分大小写的唯一索引，同时兼容旧记录的 .git 和尾斜杠。
+        key = url.lower()
+        row = conn.execute(
+            "SELECT id FROM candidates WHERE lower(rtrim(repo_url, '/')) IN (?, ?) ORDER BY id LIMIT 1",
+            (key, key + ".git")).fetchone()
         if row:
             return row["id"]
         cur = conn.execute(
