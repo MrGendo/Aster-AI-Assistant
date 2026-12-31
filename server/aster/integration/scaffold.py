@@ -1,16 +1,18 @@
 """生成与验证候选适配器。测试后固定执行版本，避免后续草稿覆盖已批准的代码。"""
 import json
+import os
 import re
 import subprocess
 import time
 from uuid import uuid4
 
-from ..config import DATA_DIR, WORKER_PYTHON, SANDBOX_DIR
+from ..config import DATA_DIR, SANDBOX_DIR, WORKER_PYTHON
 from ..gateway import core as gateway
+from ..log import get_logger
 from ..providers import router as provider
 from ..runtime import runner
+from ..runtime import sandbox as tool_sandbox
 from ..runtime.environment import worker_env
-from ..log import get_logger
 
 log = get_logger("scaffold")
 
@@ -33,6 +35,8 @@ worker 协议：从 stdin 读 JSON，向 stdout 打印结果 JSON（最后一行
 
 def generate(conn, candidate_id: int) -> dict:
     """生成适配草稿并落盘。返回 {ok, draft_path?, name?, error?}"""
+    if provider.codex_test():
+        return {"ok": False, "error": "Codex 测试模式不生成或执行适配器，不安装第三方依赖"}
     cand = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
     if not cand or cand["lifecycle"] not in ("compared", "pending_approval"):
         return {"ok": False, "error": "请先完成评估，已接入的候选不能覆盖原始草稿"}
@@ -41,6 +45,8 @@ def generate(conn, candidate_id: int) -> dict:
         (candidate_id,),
     ).fetchone()
     facts = json.loads(report["evidence_json"]) if report else {}
+    if "sources" in facts and not facts["sources"]:
+        return {"ok": False, "error": "最近一次评估缺少主仓快照，请先重新评估"}
 
     if not provider.available():
         return {"ok": False, "error": "未配置模型，不能生成适配草稿"}
@@ -98,6 +104,10 @@ def _draft(candidate_id):
 
 def run_isolated_test(conn, candidate_id: int, task_id=None) -> dict:
     """L2 批准仅覆盖一个草稿快照。独立目录和环境不提供网络或系统调用隔离。"""
+    if tool_sandbox.enabled():
+        return {"ok": False, "error": "严格工具沙箱不执行外部适配器，也不安装依赖"}
+    if provider.codex_test():
+        return {"ok": False, "error": "Codex 测试模式不生成或执行适配器，不安装第三方依赖"}
     cand = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
     if not cand or cand["lifecycle"] not in ("compared", "isolated_test", "integration_eval", "pending_approval"):
         return {"ok": False, "error": "请先完成候选评估"}
@@ -106,6 +116,10 @@ def run_isolated_test(conn, candidate_id: int, task_id=None) -> dict:
     except (OSError, ValueError, AttributeError) as exc:
         return {"ok": False, "error": f"草稿不可用，请检查源码、样例与依赖（{type(exc).__name__}）"}
     deps = meta.get("requirements") or []
+    if deps and os.getenv("ASTER_ENABLE_AUTO_INSTALL") != "1":
+        return {"ok": False, "error": "自动安装依赖默认关闭，请审核依赖并显式启用后再试"}
+    if conn.execute("SELECT 1 FROM capabilities WHERE name=?", (meta["name"],)).fetchone():
+        return {"ok": False, "error": "已有同名能力，请更换草稿名称"}
     reason = (f"候选 #{candidate_id} · {cand['repo_url']} · 版本 {fingerprint[:12]}。"
               f"本机运行生成代码，未隔离网络和文件系统。依赖包 {', '.join(deps) or '无'}。"
               + ("测试成功后将接入，原请求执行另走能力审批。" if task_id else "仅运行样例，接入需单独确认。"))
@@ -122,7 +136,7 @@ def run_isolated_test(conn, candidate_id: int, task_id=None) -> dict:
         sandbox.mkdir(parents=True)
         env = worker_env(meta["name"], sandbox, draft=True)
         if deps:
-            subprocess.run([str(WORKER_PYTHON), "-m", "pip", "install", "--only-binary=:all:",
+            subprocess.run([str(WORKER_PYTHON), "-m", "pip", "--isolated", "install", "--only-binary=:all:",
                             "--target", str(directory), "--", *deps], env=env, cwd=sandbox,
                            capture_output=True, timeout=240, check=True)
         path = directory / "adapter.py"
@@ -146,6 +160,10 @@ def activate(conn, cid: int) -> dict:
     """候选、正式能力和版本记录必须同时生效，且绑定最后一次成功测试的快照。"""
     from ..evaluation import regression
 
+    if tool_sandbox.enabled():
+        raise ValueError("严格工具沙箱不接入外部适配器")
+    if provider.codex_test():
+        raise ValueError("Codex 测试模式不接入外部适配器")
     with conn:
         conn.execute("BEGIN IMMEDIATE")
         cand = conn.execute("SELECT * FROM candidates WHERE id=?", (cid,)).fetchone()

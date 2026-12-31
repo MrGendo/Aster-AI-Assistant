@@ -22,19 +22,27 @@ LANG_BY_EXT = {
 }
 
 
-def clone(url: str, sandbox: Path) -> tuple[bool, str]:
-    dest = sandbox / "repo"
-    try:
-        proc = subprocess.run(
-            ["git", "-c", "credential.helper=", "clone", "--depth", "1", "--", url, str(dest)],
-            capture_output=True, text=True, timeout=300,
-        )
-    except subprocess.TimeoutExpired:
-        return False, "克隆超时（>300 秒），仓库可能过大或网络不通"
-    if proc.returncode != 0:
-        err = (proc.stderr or "").strip().splitlines()
-        return False, err[-1] if err else "git clone 失败（原因未知）"
-    return True, ""
+def clone(url: str, sandbox: Path) -> tuple[Path | None, str]:
+    # 只重试一次传输故障，用新目录避免分析半成品。认证失败和仓库不存在直接返回。
+    for attempt in range(2):
+        dest = sandbox / ("repo_retry" if attempt else "repo")
+        args = ["git", "-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=25"]
+        if attempt:
+            args += ["-c", "http.version=HTTP/1.1"]
+        try:
+            proc = subprocess.run(
+                [*args, "clone", "--depth", "1", "--no-tags", "--", url, str(dest)],
+                capture_output=True, text=True, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if proc.returncode == 0:
+            return dest, ""
+        if not re.search(r"RPC failed|early EOF|expected 'packfile'|expected flush|timed out|"
+                         r"connection (?:reset|closed)|could not resolve|transfer closed|too slow|"
+                         r"HTTP (?:502|503|504)|error: (?:502|503|504)", proc.stderr or "", re.I):
+            return None, "请确认是可访问的公开仓库，并检查 Git 网络配置"
+    return None, "网络中断或超时，已重试一次，请稍后再试"
 
 
 def analyze(dest: Path) -> dict:
@@ -147,13 +155,13 @@ def main() -> int:
         return 4
 
     sandbox = Path(os.environ.get("ASTER_SANDBOX", "."))
-    ok, err = clone(url, sandbox)
-    if not ok:
+    repo, err = clone(url, sandbox)
+    if not repo:
         print(json.dumps({"error": f"克隆失败：{err}。可能原因：仓库不存在/私有/网络受限"}, ensure_ascii=False))
         return 2
 
     try:
-        report = analyze(sandbox / "repo")
+        report = analyze(repo)
     except TooLarge as e:
         print(json.dumps({"error": str(e)}, ensure_ascii=False))
         return 3

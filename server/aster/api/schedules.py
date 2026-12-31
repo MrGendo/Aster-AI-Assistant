@@ -1,4 +1,6 @@
 # 定时调度 API：schedules CRUD + notifications
+import json
+
 from fastapi import APIRouter, HTTPException
 
 from .. import scheduler as job_sched
@@ -27,12 +29,14 @@ def list_schedules() -> list[dict]:
 @router.post("/schedules")
 def create_schedule(body: dict) -> dict:
     """创建调度（解析逻辑在 scheduler.create，与对话入口共用）"""
-    goal = (body.get("goal") or "").strip()
-    when = (body.get("when") or body.get("goal") or "").strip()
+    goal = body.get("goal")
+    when = body.get("when") or goal
     kind = body.get("kind") or "task"
-    if not goal or kind not in ("task", "alarm"):
+    if (not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 4000
+            or not isinstance(when, str) or not 1 <= len(when.strip()) <= 4000
+            or kind not in ("task", "alarm")):
         raise HTTPException(422, "需要 goal 与 kind(task|alarm)")
-    row, err = job_sched.create(kind, goal, when)
+    row, err = job_sched.create(kind, goal.strip(), when.strip())
     if err:
         raise HTTPException(422, err)
     return row
@@ -40,16 +44,19 @@ def create_schedule(body: dict) -> dict:
 
 @router.patch("/schedules/{sid}")
 def toggle_schedule(sid: int, body: dict) -> dict:
-    import json as _json
+    if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+        raise HTTPException(422, "只接受布尔值 enabled")
+    enabled = body["enabled"]
     conn = connect()
     try:
-        row = _row(conn, sid)
-        if "enabled" not in body:
-            raise HTTPException(422, "只支持 enabled 开关")
-        enabled = 1 if body["enabled"] else 0
-        tj = _json.loads(row["trigger_json"])
-        next_ts = job_sched.set_enabled(sid, tj, bool(enabled))
         with tx(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            row = _row(conn, sid)
+            tj = json.loads(row["trigger_json"])
+            if enabled and (not job_sched.valid_trigger(tj)
+                            or (tj["type"] == "date" and row["last_run_at"] is not None)):
+                raise HTTPException(409, "调度已执行、过期或时间无效，请重新创建")
+            next_ts = job_sched.set_enabled(sid, tj, enabled)
             conn.execute("UPDATE schedules SET enabled=?, next_run_at=? WHERE id=?",
                          (enabled, next_ts, sid))
         return dict(_row(conn, sid))

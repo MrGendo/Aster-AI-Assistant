@@ -1,10 +1,19 @@
 # 回归评测 API：用例 CRUD / 执行 / 准出凭据 / 教训沉淀（QA 平台化 §A §C）
-from fastapi import APIRouter, BackgroundTasks, HTTPException
+from contextlib import closing
+
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query
 
 from ..db import connect, tx
-from ..evaluation import regression
+from ..evaluation import metrics, regression
 
 router = APIRouter(tags=["evals"])
+
+
+@router.get("/evals/metrics")
+def task_metrics(days: int = Query(7, ge=1, le=90)) -> dict:
+    """最近创建的任务。完成率分母为全部终态，质量通过率分母为有明确评审的终态。"""
+    with closing(connect()) as conn:
+        return metrics.task_metrics(conn, days)
 
 
 @router.get("/eval/cases")

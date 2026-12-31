@@ -73,7 +73,8 @@ const nodes = computed(() => {
     position: { x: s._x, y: s._y },
     data: {
       label: `步骤${s.seq} ${s.step_desc.slice(0, 18)}`,
-      dur: durOf(s), status: s.status, seq: s.seq,
+      // 图中连线使用任务内序号，查输入输出时必须用数据库中的步骤编号。
+      dur: durOf(s), status: s.status, stepId: s.id,
     },
     style: {
       border: `2px solid ${STATUS_COLOR[s.status] || "#86868b"}`,
@@ -113,7 +114,7 @@ const edges = computed(() => {
     </div>
     <div v-show="expanded" class="dag-canvas">
       <VueFlow :nodes="nodes" :edges="edges" :fit-view-on-init="true" :min-zoom="0.3"
-               @node-click="(_, n) => emit('select', n.data.seq)">
+               @node-click="({ node }) => emit('select', node.data.stepId)">
         <template #node-default="{ id, data }">
           <div class="dag-node" :style="{ borderColor: STATUS_COLOR[data.status] }"
                :title="`状态：${data.status}`">

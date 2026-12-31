@@ -33,8 +33,10 @@ jobs:
           pnpm --dir web install --frozen-lockfile
       - name: 后端与模型协议
         run: |
-          ruff check --select E9,F server/aster server/tests capabilities tools/smoke_ui.py
+          ruff check --select E9,F server/aster server/tests capabilities tools/smoke_ui.py tools/smoke_codex.py tools/smoke_continuations.py tools/benchmark_agent.py
+          sh -n Aster.command && sh -n Aster-Autonomy.command
           python -m pytest server/tests -q
+          python tools/benchmark_agent.py
       - name: 前端和浏览器验收
         run: |
           pnpm --dir web build

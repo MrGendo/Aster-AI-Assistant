@@ -1,9 +1,10 @@
 <script setup>
 // 统一的任务结果渲染组件：当前任务卡 / 首页历史 / 任务中心三处共用
 // 此前结果渲染抄了三份且逐渐漂移（历史无回答面板、无事件卡）——组件化终结该问题
-import { ref } from "vue";
+import { computed, ref, watch } from "vue";
 import MarkdownIt from "markdown-it";
 import DagView from "./DagView.vue";
+import { isTerminal } from "./taskStatus.js";
 
 // Markdown 渲染（html:false 转义原始标签，本地内容的安全底线）
 const md = new MarkdownIt({ html: false, linkify: true }).disable("image");
@@ -16,31 +17,35 @@ const props = defineProps({
 });
 const emit = defineEmits(["approve", "reject"]);
 
-const STATUS_TEXT = {
-  pending: "待处理", planning: "规划中", executing: "执行中", awaiting_user: "等待确认",
-  verifying: "验证中", completed: "已完成", partial: "部分完成", failed: "失败", cancelled: "已取消",
-};
-const isTerminal = (s) => ["completed", "partial", "failed", "cancelled"].includes(s);
-
-async function api(path) {
-  const res = await fetch(`/api${path}`, { headers: { "Content-Type": "application/json" } });
-  return res.ok ? res.json() : { error: "请求失败" };
-}
-
 // 步骤级 trace：点击步骤行展开输入/输出
 const openStep = ref(null);
 const stepIO = ref(null);
-async function toggleStep(sid) {
-  if (openStep.value === sid) { openStep.value = null; return; }
-  openStep.value = sid;
-  stepIO.value = await api(`/steps/${sid}/io`);
+const readError = ref(false);
+function toggleStep(sid) {
+  openStep.value = openStep.value === sid ? null : sid;
 }
+// 切换步骤或执行状态变化时清掉旧数据，审批前不能展示上一个步骤的输入。
+watch([openStep, () => props.task.steps?.find(s => s.id === openStep.value)?.status],
+  async ([sid, status], _, onCleanup) => {
+    stepIO.value = null;
+    readError.value = false;
+    if (!sid || !status) return;
+    const request = new AbortController();
+    onCleanup(() => request.abort());
+    try {
+      const res = await fetch(`/api/steps/${sid}/io`, { signal: request.signal });
+      const data = await res.json();
+      if (!res.ok || data.id !== sid) throw new Error();
+      if (!request.signal.aborted) stepIO.value = data;
+    } catch {
+      if (!request.signal.aborted) readError.value = true;
+    }
+  });
 
 // 本任务待审批单
 const approvalsFor = (tid) => props.pending.filter((a) => a.task_id === tid);
 
 // 质量报告（库列为字符串，安全解析）
-import { computed } from "vue";
 const qj = computed(() => {
   try { return typeof props.task.quality_json === "string"
     ? JSON.parse(props.task.quality_json) : props.task.quality_json; }
@@ -61,11 +66,15 @@ const qj = computed(() => {
       步骤 {{ s.seq }}：{{ s.step_desc }}
       <span class="hint">（点击查看输入输出）</span>
       <span v-if="s.error" class="err">{{ s.error }}</span>
-      <div v-if="openStep === s.id && stepIO" class="io-box" @click.stop>
-        <b>输入</b>
-        <pre class="result">{{ stepIO.input || "（无）" }}</pre>
-        <b>输出</b>
-        <pre class="result">{{ stepIO.output || stepIO.error || "（无）" }}</pre>
+      <div v-if="openStep === s.id" class="io-box" @click.stop>
+        <span v-if="readError" role="alert" class="err">步骤读取失败，请重新展开后核对。</span>
+        <span v-else-if="!stepIO" role="status">正在读取输入输出…</span>
+        <template v-else>
+          <b>输入</b>
+          <pre class="result">{{ stepIO.input || "（无）" }}</pre>
+          <b>输出</b>
+          <pre class="result">{{ stepIO.output || stepIO.error || "（无）" }}</pre>
+        </template>
       </div>
     </div>
 
@@ -73,6 +82,9 @@ const qj = computed(() => {
       已收到取消请求，将在当前步骤停止后生效
     </div>
 
+    <div v-if="task.tokens_used > 0" class="q-row">
+      <span>任务累计用量</span><b>{{ task.tokens_used.toLocaleString() }} token</b>
+    </div>
     <!-- 质量报告（QA）：验证链与证据的结构化呈现，未验证事项显式列出 -->
     <div v-if="qj && isTerminal(task.status)" class="quality-card">
       <div class="q-head">质量报告</div>

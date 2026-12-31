@@ -1,65 +1,97 @@
 # FastAPI 应用：REST + SSE（任务进度轮询推送）
+import asyncio
+import fcntl
 import time
 from contextlib import asynccontextmanager, closing
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .. import scheduler
+from ..config import DATA_DIR
 from ..db import connect, migrate
 from ..gateway import core as gateway
-from ..runtime import registry
-from . import caps, chat, discovery, evals, evolution, memories, schedules, system, tasks, todos
+from ..memory.projects import ProjectError
+from ..orchestrator import continuations as queue
+from ..providers import router as provider
+from ..providers.codex_cli import CodexError
+from ..runtime import registry, sandbox
+from ..watch import loop as watch_loop
+from . import caps, chat, continuations, discovery, evals, evolution, memories, projects, schedules, system, tasks, todos
+
+
+@asynccontextmanager
+async def lifespan(app):
+    # 服务恢复只能由该目录的唯一实例执行，否则第二个进程会把仍在运行的任务置为失败。
+    with (DATA_DIR / "service.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("此数据目录已有 Aster 实例，请使用不同的 ASTER_DATA_DIR") from None
+        async with _services():
+            yield
+
+
+@asynccontextmanager
+async def _services():
+    with closing(connect()) as conn:
+        migrate(conn)
+        registry.ensure_builtin(conn)
+        gateway.expire_stale(conn)
+        _recover(conn)
+        _seed(conn)
+    stop_watch = watch_loop.start()
+    stop = asyncio.Event()
+    worker = None
+    try:
+        scheduler.start()
+        if provider.codex_test():
+            worker = asyncio.create_task(queue.supervise(stop))
+        yield
+    finally:
+        stop.set()
+        if worker:
+            await worker
+        scheduler.stop()
+        stop_watch.set()
 
 
 def create_app() -> FastAPI:
-    from fastapi.middleware.cors import CORSMiddleware
-
-    @asynccontextmanager
-    async def lifespan(app):
-        from .. import scheduler
-        from ..watch import loop
-
-        with closing(connect()) as conn:
-            migrate(conn)
-            registry.ensure_builtin(conn)
-            gateway.expire_stale(conn)
-            _recover(conn)
-            _seed(conn)
-        stop = loop.start()
-        try:
-            scheduler.start()
-            yield
-        finally:
-            stop.set()
-            scheduler.stop()
-
     app = FastAPI(title="Aster Platform", version="0.2.0", lifespan=lifespan)
-    # 本地 Web 前端跨源
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-        allow_methods=["*"], allow_headers=["*"],
-    )
 
-    # 本地单用户服务。拦截非本机来源发起的浏览器写请求，包括无需预检的表单。
-    from starlette.middleware.trustedhost import TrustedHostMiddleware
-    from starlette.responses import JSONResponse
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+    @app.exception_handler(ProjectError)
+    async def unavailable_project(request: Request, exc: ProjectError):
+        return JSONResponse({"type": "error", "error": str(exc), "detail": str(exc)}, status_code=409)
+
+    @app.exception_handler(CodexError)
+    async def codex_unavailable(request: Request, exc: CodexError):
+        return JSONResponse({"type": "error", "error": str(exc), "detail": str(exc)}, status_code=503)
 
     @app.middleware("http")
-    async def check_origin(request, call_next):
+    async def local_only(request: Request, call_next):
+        # 仅同源浏览器和本地 CLI。CORS 单独使用不能阻止跨站写入。
         origin = request.headers.get("origin")
-        allowed = {str(request.base_url).rstrip("/"), "http://localhost:5173", "http://127.0.0.1:5173"}
-        if request.method not in ("GET", "HEAD", "OPTIONS") and origin and origin not in allowed:
-            return JSONResponse({"detail": "拒绝非本地来源操作"}, status_code=403)
-        return await call_next(request)
+        if origin and origin != f"{request.url.scheme}://{request.headers['host']}":
+            return JSONResponse({"detail": "请从 Aster 本地页面访问"}, status_code=403)
+        response = await call_next(request)
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = "img-src 'self' data:; frame-ancestors 'none'"
+        return response
+
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
 
     app.include_router(tasks.router, prefix="/api")
     app.include_router(caps.router, prefix="/api")
     app.include_router(memories.router, prefix="/api")
+    app.include_router(projects.router, prefix="/api")
     app.include_router(system.router, prefix="/api")
     app.include_router(discovery.router, prefix="/api")
     app.include_router(evolution.router, prefix="/api")
     app.include_router(chat.router, prefix="/api")
+    app.include_router(continuations.router, prefix="/api")
     app.include_router(todos.router, prefix="/api")
     app.include_router(schedules.router, prefix="/api")
     app.include_router(evals.router, prefix="/api")
@@ -68,6 +100,13 @@ def create_app() -> FastAPI:
     from starlette.staticfiles import StaticFiles
     from ..config import ROOT
     dist = ROOT / "web" / "dist"
+    # 独立构建供现有服务并行试用，日常实例始终使用原来的静态文件。
+    test_dist = ROOT / "web" / "codex-test" / "dist"
+    strict_dist = ROOT / "web" / "autonomy" / "dist"
+    if provider.codex_test() and sandbox.enabled() and (strict_dist / "index.html").is_file():
+        dist = strict_dist
+    elif provider.codex_test() and (test_dist / "index.html").is_file():
+        dist = test_dist
 
     # 缓存策略（vite 部署标准）：index.html 必须每次回源校验，否则浏览器会
     # 启发式缓存旧页面、引用已被新构建删除的旧哈希资源——DAG 箭头"改了却
@@ -85,12 +124,15 @@ def create_app() -> FastAPI:
         app.mount("/", CachedStatic(directory=dist, html=True), name="web")
     return app
 
+
 def _recover(conn):
     """单实例启动时收束前次中断的任务。保留产物和等待人工确认的任务，不自动重放副作用。"""
     from ..orchestrator import core
     now = int(time.time())
     for row in conn.execute("SELECT id FROM tasks WHERE status IN "
                             "('pending','planning','executing','verifying')").fetchall():
+        if queue.recover(conn, row):
+            continue
         core._fail(conn, row["id"], "服务在执行期间中断，请核对已有结果后手动重试")
     with conn:
         conn.execute("UPDATE runs SET finished_at=?,error='服务中断' WHERE finished_at IS NULL", (now,))

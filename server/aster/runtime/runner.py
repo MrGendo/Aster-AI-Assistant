@@ -3,6 +3,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from ..config import CAPABILITIES_DIR, DATA_DIR, SANDBOX_DIR, WORKER_PYTHON
 from ..db import connect, tx
 from ..gateway import core as gateway
 from ..log import get_logger
+from . import sandbox as tool_sandbox
 from .artifacts import write_result
 
 log = get_logger("runner")
@@ -111,22 +113,32 @@ def run_capability(cap_row, task_id, step_id, payload: dict, timeout_s: int = 30
 
 
 def _run_with_conn(conn, cap_row, task_id, step_id, payload, timeout_s):
-    from .environment import worker_env
+    from ..providers import router as provider
+    from . import registry
+    from .environment import public_git_env, worker_env
 
     name, risk, entry = cap_row["name"], cap_row["risk_level"], cap_row["entry"]
     if _cancelled(conn, task_id):
         return RunResult(False, -15, {}, "任务已取消", blocked=True)
+    trusted = cap_row["source"] == "builtin" and entry == f"{name}/run.py"
+    strict = tool_sandbox.enabled()
+    if strict and (not trusted or name not in tool_sandbox.ALLOWED):
+        return RunResult(False, 4, {}, "严格工具沙箱只支持内置文本统计和本地日报整理", blocked=True)
+    if provider.codex_test() and (not trusted or registry.unavailable_in_test(name)):
+        return RunResult(False, 4, {}, f"Codex 测试模式未开放 {name}，未启动扩展或外部模型", blocked=True)
     try:
         script = _entry(entry)
-        version = ""
-        if entry.startswith("_drafts/"):
-            version = gateway.digest(script.read_text(encoding="utf-8"))
+        if strict and script != CAPABILITIES_DIR.resolve() / name / "run.py":
+            return RunResult(False, 4, {}, "严格工具沙箱拒绝重定向的能力入口", blocked=True)
+        version = gateway.digest(script.read_text(encoding="utf-8"))
+        draft = entry.startswith("_drafts/")
+        if draft:
             expected = json.loads(cap_row["descriptor_json"]).get("script_digest")
             if expected and expected != version:
                 return RunResult(False, 4, {}, "适配代码与已测试版本不符，请重新审阅", blocked=True)
         fingerprint = gateway.digest([step_id, entry, cap_row["version"], payload, version])
     except (ValueError, OSError) as exc:
-        return RunResult(False, 4, {}, str(exc))
+        return RunResult(False, 4, {}, str(exc), blocked=strict)
     reason = f"运行 {name}（{risk}），请核对本次输入和资源消耗。"
     verdict, call_id = gateway.authorize(conn, name, risk, task_id, fingerprint, reason)
     if verdict != "allowed":
@@ -144,19 +156,36 @@ def _run_with_conn(conn, cap_row, task_id, step_id, payload, timeout_s):
         conn.execute("UPDATE task_steps SET capability_id=? WHERE id=?", (cap_row["id"], step_id))
 
     try:
-        sandbox = SANDBOX_DIR / f"t{task_id or 'adhoc'}_{uuid4().hex}"
-        sandbox.mkdir(parents=True)
-        py = os.environ.get(f"ASTER_WORKER_PYTHON_{name.upper()}", str(WORKER_PYTHON))
-        env = worker_env(name, sandbox, entry.startswith("_drafts/"))
-        result = _invoke(conn, task_id, [py, str(script)], env, payload, timeout_s)
+        if strict:
+            # 白名单工具只通过标准输出交付。jieba 每次可能产生近 9 MiB 词典缓存，
+            # 工具退出即可回收临时目录，检查点和审计另存于 runs 及主库。
+            with tempfile.TemporaryDirectory(prefix=f"t{task_id or 'adhoc'}_", dir=SANDBOX_DIR) as work:
+                cmd, env = tool_sandbox.prepare(name, script, Path(work))
+                result = _invoke(conn, task_id, cmd, env, payload, timeout_s)
+        else:
+            sandbox = SANDBOX_DIR / f"t{task_id or 'adhoc'}_{uuid4().hex}"
+            sandbox.mkdir(parents=True, mode=0o700)
+            dedicated = CAPABILITIES_DIR.parent / ".venvs" / name / "bin/python"
+            default = dedicated if trusted and dedicated.is_file() else WORKER_PYTHON
+            py = os.environ.get(f"ASTER_WORKER_PYTHON_{name.upper()}", str(default)) if not draft else str(default)
+            if provider.codex_test():
+                py = sys.executable
+            env = public_git_env(sandbox) if trusted and name == "repo_analysis" else worker_env(
+                name, sandbox, draft=not trusted)
+            cmd = [py, str(script)]
+            result = _invoke(conn, task_id, cmd, env, payload, timeout_s)
         if result.output:
             result.output_path = write_result(task_id, result.output)
+    except tool_sandbox.SandboxError as exc:
+        result = RunResult(False, 4, {}, str(exc), blocked=True)
     except FileNotFoundError:
-        result = RunResult(False, 2, {}, f"能力 {name} 启动失败，请检查 Python 解释器和安装路径")
+        result = RunResult(False, 2, {}, "严格工具沙箱启动失败，请检查系统支持" if strict else
+                           f"能力 {name} 启动失败，请检查 Python 解释器和安装路径", blocked=strict)
     except RuntimeError:
         result = RunResult(False, 2, {}, f"能力 {name} 未就绪，请检查模型配置与扩展依赖")
     except (OSError, ValueError) as exc:
-        result = RunResult(False, 2, {}, f"能力 {name} 运行失败（{type(exc).__name__}），请检查配置和依赖")
+        result = RunResult(False, 2, {}, f"能力 {name} 运行失败（{type(exc).__name__}），请检查配置和依赖",
+                           blocked=strict)
     result.duration_ms = int((time.monotonic() - started) * 1000)
     now = int(time.time())
     state = "success" if result.ok else "cancelled" if result.blocked else "failed"

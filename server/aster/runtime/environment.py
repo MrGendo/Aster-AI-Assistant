@@ -1,25 +1,48 @@
-"""给能力传递所需配置。独立目录与环境变量白名单并不提供操作系统级隔离。"""
+"""子进程环境按用途构造。工作目录和环境隔离不能代替操作系统沙箱。"""
 import os
+import re
+import subprocess
 from pathlib import Path
 
 from ..config import DATA_DIR
 from ..providers import router as provider
 
-MODEL_WORKERS = {"deep_research", "browser_browse", "mem0_memory", "replay_grade"}
+MODEL_WORKERS = {"browser_browse", "deep_research", "mem0_memory", "replay_grade"}
 
 
-def worker_env(name: str, sandbox: Path, draft: bool = False) -> dict:
-    allowed = {"PATH", "LANG", "LC_ALL", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"}
-    if not draft:
-        allowed.update({"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"})
-    env = {k: v for k, v in os.environ.items() if k in allowed}
-    env.update(ASTER_SANDBOX=str(sandbox), HOME=str(sandbox), PYTHONUTF8="1", GIT_TERMINAL_PROMPT="0")
+def command_env(*extra: str) -> dict[str, str]:
+    keys = ("PATH", "LANG", "LC_ALL", "TMPDIR", "TZ", "SSL_CERT_FILE", *extra)
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
+def worker_env(name: str, sandbox: Path, draft: bool = False) -> dict[str, str]:
+    env = command_env()
+    env.update(ASTER_SANDBOX=str(sandbox), HOME=str(sandbox), PYTHONUTF8="1",
+               GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     if not draft and name in MODEL_WORKERS:
         cfg = provider.provider_config()
         if not cfg["api_key"]:
-            raise RuntimeError("未配置模型")
-        env.update(HOME=str(Path.home()), ASTER_DATA_DIR=str(DATA_DIR), ASTER_MODEL=cfg["model"],
-                   ANTHROPIC_API_KEY=cfg["api_key"], ANTHROPIC_AUTH_TOKEN=cfg["api_key"])
+            raise ValueError("该能力需要模型，请先配置模型环境变量并重启服务")
+        env.update(ANTHROPIC_API_KEY=cfg["api_key"], ASTER_MODEL=cfg["model"],
+                   ASTER_DATA_DIR=str(DATA_DIR), HOME=str(Path.home()))
         if cfg["base_url"]:
             env["ANTHROPIC_BASE_URL"] = cfg["base_url"]
+    return env
+
+
+def public_git_env(sandbox: Path) -> dict[str, str]:
+    """公开仓库只复用 GitHub 对应的不带认证的本机代理，避免继承凭证助手和地址改写。"""
+    env = worker_env("repo_analysis", sandbox)
+    try:
+        cfg = subprocess.run(
+            ["git", "config", "--global", "--get-urlmatch", "http.proxy", "https://github.com/"],
+            env=command_env("HOME", "XDG_CONFIG_HOME"), cwd=sandbox,
+            capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return env
+    proxy = cfg.stdout.strip()
+    if cfg.returncode == 0 and re.fullmatch(
+            r"(?:https?|socks5h?)://(?:localhost|127\.0\.0\.1|\[::1\]):[1-9][0-9]{0,4}/?", proxy):
+        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.proxy",
+                   GIT_CONFIG_VALUE_0=proxy)
     return env

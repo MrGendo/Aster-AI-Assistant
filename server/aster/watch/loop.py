@@ -1,22 +1,27 @@
 # watchlist 巡检：自研轻量调度（sleep-loop，沿用既有"自研调度"决策）
 # 变更探测用 git ls-remote（免认证、无限速），变更即生成一条可见任务提醒用户
+import re
 import subprocess
 import threading
 import time
 
+from ..config import SANDBOX_DIR
 from ..db import connect
 from ..log import get_logger
+from ..runtime.environment import public_git_env
 
 log = get_logger("watch")
 CHECK_INTERVAL_S = 600  # 巡检节奏：每 10 分钟扫一遍到期项
 
 
 def _head_of(repo_url: str) -> str | None:
+    if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+/?", repo_url):
+        return None
     try:
-        out = subprocess.run(["git", "ls-remote", repo_url, "HEAD"],
-                             capture_output=True, text=True, timeout=30)
+        out = subprocess.run(["git", "ls-remote", "--", repo_url, "HEAD"], cwd=SANDBOX_DIR,
+                             capture_output=True, text=True, timeout=30, env=public_git_env(SANDBOX_DIR))
         return out.stdout.split()[0] if out.returncode == 0 and out.stdout else None
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 

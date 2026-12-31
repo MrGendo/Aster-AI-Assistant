@@ -15,6 +15,7 @@ from apscheduler.triggers.date import DateTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from .db import connect, tx
+from .providers.codex_cli import CodexError
 
 _sched: BackgroundScheduler | None = None
 
@@ -180,7 +181,7 @@ def sync_all() -> None:
         return
     conn = connect()
     try:
-        rows = conn.execute("SELECT id, trigger_json, enabled FROM schedules").fetchall()
+        rows = conn.execute("SELECT id, trigger_json, enabled, last_run_at FROM schedules").fetchall()
     finally:
         conn.close()
     for r in rows:
@@ -188,6 +189,9 @@ def sync_all() -> None:
             continue
         try:
             tj = json.loads(r["trigger_json"])
+            if tj.get("type") == "date" and r["last_run_at"] is not None:
+                _update_row(r["id"], enabled=0, next_run_at=None)
+                continue
             if tj.get("type") == "date" and tj.get("run_at", 0) < time.time() - 300:
                 _update_row(r["id"], enabled=0, next_run_at=None)
                 _notify("alarm", f"调度 #{r['id']} 在停机期间已过期，请检查是否需要重新安排")
@@ -208,52 +212,67 @@ def _update_row(row_id: int, **fields) -> None:
     try:
         with tx(conn):
             sets = ", ".join(f"{k}=?" for k in fields)
-            conn.execute(f"UPDATE schedules SET {sets} WHERE id=?",
+            # 补跑可能早于注册结果回写，不得让已领取的调度重新出现下次执行时间。
+            conn.execute(f"UPDATE schedules SET {sets} WHERE id=? AND enabled=1",
                          (*fields.values(), row_id))
     finally:
         conn.close()
 
 
 def _fire(row_id: int) -> None:
-    """到点回调：task → 建任务走执行链（门禁照常）；alarm → 落通知。一次性触发后自禁用"""
+    """一次性回调在任何模型调用和外部操作前领取，通知失败或重启都不自动重放。"""
     import asyncio
     conn = connect()
     try:
-        row = conn.execute("SELECT * FROM schedules WHERE id=?", (row_id,)).fetchone()
+        row = conn.execute("SELECT * FROM schedules WHERE id=? AND enabled=1", (row_id,)).fetchone()
+        if not row:
+            return
+        tj = json.loads(row["trigger_json"])
+        if tj["type"] == "date":
+            with tx(conn):
+                claimed = conn.execute(
+                    "UPDATE schedules SET enabled=0, last_run_at=?, next_run_at=NULL "
+                    "WHERE id=? AND enabled=1 AND last_run_at IS NULL", (int(time.time()), row_id))
+            if not claimed.rowcount:
+                return
     finally:
         conn.close()
-    if not row or not row["enabled"]:
-        return
-    tj = json.loads(row["trigger_json"])
     task_id = None
     if row["kind"] == "task":
         from .orchestrator import core as orchestrator
         conn = connect()
         try:
             goal = execution_goal(row["goal"]) or row["goal"]
-            intent = orchestrator.classify(goal, scheduled=True)
-            task_id = orchestrator.create_task_with_intent(conn, goal, intent)
+            intent, tokens = orchestrator.classify_with_usage(goal, scheduled=True)
+            task_id = orchestrator.create_task_with_intent(conn, goal, intent, initial_tokens=tokens)
+            with tx(conn):
+                conn.execute("UPDATE schedules SET last_task_id=? WHERE id=?", (task_id, row_id))
+        except CodexError as exc:
+            # 分类尚未建任务。明确通知并正常收尾，不能让一次性调度在重启时再次消耗额度。
+            _notify("task_done", f"定时任务未启动，{exc}")
         finally:
             conn.close()
-        asyncio.run(orchestrator.execute(task_id))  # 线程里新开事件循环（调度线程独立）
-        # L1 能力会停在审批口（awaiting_user）——如实通知"待批准"，不谎报完成
-        st, summary = _task_status(task_id)
-        if st == "awaiting_user":
-            _notify("task_done", f"定时任务等待你的批准：{row['goal'][:50]}（任务 #{task_id}）", task_id)
-        else:
-            _notify("task_done", f"定时任务执行完毕（#{task_id} {st}）：{row['goal'][:40]}\n{summary}", task_id)
+        if task_id is not None:
+            asyncio.run(orchestrator.execute(task_id))  # 线程里新开事件循环（调度线程独立）
+            # L1 能力会停在审批口（awaiting_user）——如实通知"待批准"，不谎报完成
+            st, summary = _task_status(task_id)
+            if st == "awaiting_user":
+                _notify("task_done", f"定时任务等待你的批准：{row['goal'][:50]}（任务 #{task_id}）", task_id)
+            else:
+                _notify("task_done", f"定时任务执行完毕（#{task_id} {st}）：{row['goal'][:40]}\n{summary}", task_id)
     else:
         _notify("alarm", f"⏰ {row['goal']}")
+    if tj["type"] == "date":
+        return
     # 周期任务已由调度器安排下一轮。重复注册会使触发时间漂移，还会复活执行中被停用的任务。
     job = _sched.get_job(str(row_id)) if _sched else None
     next_ts = int(job.next_run_time.timestamp()) if job and job.next_run_time else None
     conn = connect()
     try:
         with tx(conn):
-            conn.execute("UPDATE schedules SET last_run_at=?,last_task_id=?,"
-                         "enabled=CASE WHEN ? THEN 0 ELSE enabled END,"
+            conn.execute("UPDATE schedules SET last_run_at=?, "
                          "next_run_at=CASE WHEN enabled=1 THEN ? ELSE NULL END WHERE id=?",
-                         (int(time.time()), task_id, tj["type"] == "date", next_ts, row_id))
+                         (int(time.time()), next_ts, row_id))
     finally:
         conn.close()
 
@@ -312,7 +331,7 @@ def create(kind: str, goal: str, when_text: str, use_llm: bool = True) -> tuple[
             sid = cur.lastrowid
         next_ts = add(sid, tj)
         with tx(conn):
-            conn.execute("UPDATE schedules SET next_run_at=? WHERE id=?", (next_ts, sid))
+            conn.execute("UPDATE schedules SET next_run_at=? WHERE id=? AND enabled=1", (next_ts, sid))
         row = conn.execute("SELECT * FROM schedules WHERE id=?", (sid,)).fetchone()
         return dict(row), None
     finally:

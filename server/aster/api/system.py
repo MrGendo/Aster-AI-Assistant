@@ -1,8 +1,12 @@
 # 系统 API：状态/暂停恢复/审批/审计
+import os
+
 from fastapi import APIRouter, HTTPException
 
 from ..db import connect
 from ..gateway import core as gateway
+from ..providers import codex_cli, router as provider
+from ..runtime import registry, sandbox
 
 router = APIRouter(tags=["system"])
 
@@ -11,31 +15,31 @@ router = APIRouter(tags=["system"])
 def status() -> dict:
     conn = connect()
     try:
-        info = _safe_provider_info()
-        # 启用数＝status='active' 的能力条数（enable/disable 端点即写 active/disabled）
-        enabled = conn.execute(
-            "SELECT COUNT(*) FROM capabilities WHERE status='active'"
-        ).fetchone()[0]
+        enabled = sum(not registry.unavailable_in_test(r["name"]) for r in conn.execute(
+            "SELECT name FROM capabilities WHERE status='active'"))
+        model = provider.public_config()
         return {
             "paused": gateway.is_paused(conn),
-            "provider_ready": info["has_key"],
-            "provider": info,
+            "provider_ready": model["ready"],
+            "provider": model,
+            "self_improve_enabled": False,
+            "strict_sandbox": sandbox.enabled(),
+            "auto_install_enabled": not sandbox.enabled() and not provider.codex_test() and os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
             "enabledCapabilities": enabled,
         }
     finally:
         conn.close()
 
 
-def _safe_provider_info() -> dict:
-    """只暴露非敏感信息：是否有密钥、端点域名、模型名"""
-    from ..providers.router import provider_config
-    cfg = provider_config()
-    from urllib.parse import urlsplit
-    try:
-        host = urlsplit(cfg["base_url"]).hostname or "官方默认"
-    except ValueError:
-        host = "端点无效"
-    return {"has_key": bool(cfg["api_key"]), "base_url": host, "model": cfg["model"]}
+@router.post("/system/codex")
+def set_codex(body: dict) -> dict:
+    """只允许显式启动的测试实例切换，网页没有切换到付费 API 的入口。"""
+    if provider.configured_mode() != "codex":
+        raise HTTPException(403, "请用 --provider codex 启动独立测试实例")
+    if set(body) != {"enabled"} or type(body["enabled"]) is not bool:
+        raise HTTPException(422, "只接受布尔值 enabled")
+    codex_cli.set_enabled(body["enabled"])
+    return status()
 
 
 @router.post("/system/pause")
@@ -68,12 +72,16 @@ def approvals(status: str = "pending") -> list[dict]:
             rows = conn.execute(
                 "SELECT a.id, a.risk, a.reason, a.requested_at, tc.capability, tc.task_id "
                 "FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
-                "WHERE a.decision IS NULL ORDER BY a.id DESC"
+                "LEFT JOIN tasks t ON t.id=tc.task_id "
+                "WHERE a.decision IS NULL AND (tc.task_id IS NULL OR t.status='awaiting_user') "
+                "ORDER BY a.id DESC"
             ).fetchall()
         else:
             rows = conn.execute(
                 "SELECT a.*, tc.capability, tc.task_id FROM approvals a "
-                "JOIN tool_calls tc ON tc.id=a.tool_call_id ORDER BY a.id DESC LIMIT 100"
+                "JOIN tool_calls tc ON tc.id=a.tool_call_id LEFT JOIN tasks t ON t.id=tc.task_id "
+                "WHERE a.decision IS NOT NULL OR tc.task_id IS NULL OR t.status='awaiting_user' "
+                "ORDER BY a.id DESC LIMIT 100"
             ).fetchall()
         return [dict(r) for r in rows]
     finally:
@@ -88,7 +96,9 @@ def decide_approval(aid: int, body: dict) -> dict:
     conn = connect()
     try:
         if not gateway.decide(conn, aid, decision):
-            raise HTTPException(409, "审批单不存在、已处理或已超时，请刷新后查看")
+            if conn.execute("SELECT 1 FROM approvals WHERE id=?", (aid,)).fetchone():
+                raise HTTPException(409, "审批单已过期或已处理，请刷新任务")
+            raise HTTPException(404, "审批单不存在")
         return {"ok": True}
     finally:
         conn.close()

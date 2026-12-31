@@ -55,6 +55,8 @@ def authorize(conn, capability, risk, task_id=None, args_digest="", reason="") -
     now = int(time.time())
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
+        if risk not in ("L0", "L1", "L2"):
+            return "denied", None
         if risk != "L0" and is_paused(conn):
             return "paused", None
         auto = risk == "L0" or (risk == "L1" and l1_auto_allowed(conn, capability))
@@ -125,7 +127,10 @@ def decide(conn: sqlite3.Connection, approval_id: int, decision: str) -> bool:
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT * FROM approvals WHERE id=? AND decision IS NULL", (approval_id,)).fetchone()
+            "SELECT a.* FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
+            "LEFT JOIN tasks t ON t.id=tc.task_id "
+            "WHERE a.id=? AND a.decision IS NULL AND tc.status='pending' "
+            "AND (t.id IS NULL OR t.status='awaiting_user')", (approval_id,)).fetchone()
         if not row:
             return False
         if row["requested_at"] <= now - APPROVAL_TIMEOUT_S:
@@ -139,10 +144,29 @@ def decide(conn: sqlite3.Connection, approval_id: int, decision: str) -> bool:
         return True
 
 
+def has_pending(conn: sqlite3.Connection, task_id: int) -> bool:
+    """与挂起任务共用写事务，先检查本批最早的未决单。历史拒绝不能影响新一轮。"""
+    first = conn.execute(
+        "SELECT a.id, a.requested_at FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
+        "WHERE tc.task_id=? AND tc.status='pending' AND a.decision IS NULL "
+        "ORDER BY a.requested_at LIMIT 1", (task_id,)).fetchone()
+    if not first:
+        return False
+    now = int(time.time())
+    if first["requested_at"] <= now - APPROVAL_TIMEOUT_S:
+        _reject(conn, first["id"], "timeout", now)
+        return False
+    return True
+
+
 def expire_stale(conn: sqlite3.Connection) -> int:
     now = int(time.time())
     with tx(conn):
         conn.execute("BEGIN IMMEDIATE")
-        rows = conn.execute("SELECT id FROM approvals WHERE decision IS NULL AND requested_at<=?",
-                            (now - APPROVAL_TIMEOUT_S,)).fetchall()
+        # 并行批次尚未收齐时由挂起流程检查超时，避免提前移走本批的审批依据。
+        rows = conn.execute(
+            "SELECT a.id FROM approvals a JOIN tool_calls tc ON tc.id=a.tool_call_id "
+            "LEFT JOIN tasks t ON t.id=tc.task_id "
+            "WHERE a.decision IS NULL AND a.requested_at<=? "
+            "AND (t.id IS NULL OR t.status='awaiting_user')", (now - APPROVAL_TIMEOUT_S,)).fetchall()
         return sum(_reject(conn, r["id"], "timeout", now) for r in rows)

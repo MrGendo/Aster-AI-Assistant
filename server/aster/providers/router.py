@@ -1,69 +1,106 @@
-# LLM Provider 层：默认 GLM（Anthropic 兼容端点），Anthropic 官方为备选
-# 关键约束：不假定任何官方后端——base_url/model 全部来自配置（Phase 0 PoC-5 实测事实）
+"""启动时限定模型来源。Codex 测试实例只可在 ChatGPT 登录与离线模式间切换。"""
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ..db import connect
 from ..gateway.core import _get_setting
 from ..security.keyring_store import get_secret
+from . import codex_cli
 
 CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
 
 
-def provider_config() -> dict:
-    """显式环境变量优先，兼容旧安装的密钥链和选用的 Claude 配置"""
-    config = {"api_key": "", "base_url": "", "model": os.getenv("ASTER_MODEL") or "glm-4.7"}
+def configured_mode() -> str:
     if os.getenv("ASTER_MODEL_DISABLED") == "1":
-        return config
-    # 端点和密钥必须来自同一份配置，避免把已保存的凭证发送给其他服务。
+        return "disabled"
+    value = os.getenv("ASTER_MODEL_PROVIDER", "anthropic")
+    return value if value in ("codex", "anthropic", "disabled") else "invalid"
+
+
+def codex_test() -> bool:
+    # 即使全局开关停用了模型，这个进程仍要遵守测试实例的工具限制。
+    return os.getenv("ASTER_MODEL_PROVIDER") == "codex"
+
+
+def provider_config() -> dict:
+    cfg = {"api_key": "", "base_url": "", "model": os.getenv("ASTER_MODEL") or "glm-4.7"}
+    if configured_mode() != "anthropic":
+        return cfg
     key = os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")
+    if key or os.getenv("ANTHROPIC_BASE_URL"):
+        return {**cfg, "api_key": key or "", "base_url": os.getenv("ANTHROPIC_BASE_URL", "")}
+
+    # 保留旧安装中已经保存的配对，不再启动时自动导入第三方配置。
+    key = get_secret("provider.api_key")
     if key:
-        return dict(config, api_key=key, base_url=os.getenv("ANTHROPIC_BASE_URL", ""))
+        conn = connect()
+        try:
+            return {
+                "api_key": key, "base_url": _get_setting(conn, "provider.base_url", ""),
+                "model": os.getenv("ASTER_MODEL") or _get_setting(conn, "provider.model", cfg["model"]),
+            }
+        finally:
+            conn.close()
     if os.getenv("ASTER_USE_CLAUDE_SETTINGS") == "1":
         try:
             env = json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8")).get("env", {})
             if env.get("ANTHROPIC_BASE_URL") and env.get("ANTHROPIC_AUTH_TOKEN"):
-                return dict(config, api_key=env["ANTHROPIC_AUTH_TOKEN"], base_url=env["ANTHROPIC_BASE_URL"])
-        except (AttributeError, OSError, ValueError):
+                cfg.update(api_key=env["ANTHROPIC_AUTH_TOKEN"], base_url=env["ANTHROPIC_BASE_URL"])
+        except (AttributeError, ValueError, OSError):
             pass
-        return config
-    key = get_secret("provider.api_key")
-    if not key:
-        return config
-    conn = connect()
+    return cfg
+
+
+def public_config() -> dict:
+    mode = configured_mode()
+    if mode != "anthropic":
+        if mode == "invalid":
+            reason = "不支持的 ASTER_MODEL_PROVIDER，已禁用模型"
+        elif mode == "disabled" or codex_cli.offline.is_set():
+            reason = "已停用模型"
+            mode = "disabled"
+        else:
+            reason = codex_cli.unavailable_reason()
+        return {"mode": mode, "ready": not reason, "has_key": False, "base_url": "",
+                "model": "Codex CLI" if mode == "codex" else "离线",
+                "can_toggle": configured_mode() == "codex", "reason": reason}
+    cfg = provider_config()
+    # 端点可能含认证信息、查询参数或私有路由，只展示主机名。
     try:
-        return {"api_key": key,
-                "base_url": _get_setting(conn, "provider.base_url", ""),
-                "model": os.getenv("ASTER_MODEL") or _get_setting(conn, "provider.model", "glm-4.7")}
-    finally:
-        conn.close()
+        host = urlsplit(cfg["base_url"]).hostname
+    except ValueError:
+        host = "端点无效"
+    return {"mode": mode, "ready": bool(cfg["api_key"]), "has_key": bool(cfg["api_key"]),
+            "model": cfg["model"], "base_url": host or "官方默认", "can_toggle": False,
+            "reason": "" if cfg["api_key"] else "未配置模型"}
 
 
 def available() -> bool:
-    cfg = provider_config()
-    return bool(cfg["api_key"])
+    return public_config()["ready"]
 
 
 def chat(messages: list[dict], system: str | None = None, max_tokens: int = 2048) -> str:
-    """单轮补全（Phase 1 够用：意图理解与交付生成都是一问一答）"""
     return chat_with_usage(messages, system, max_tokens)[0]
 
 
 def chat_with_usage(messages: list[dict], system: str | None = None,
                     max_tokens: int = 2048) -> tuple[str, int]:
-    """带 token 用量的补全（成本护栏记账用）：返回 (文本, input+output tokens)"""
-    import anthropic
-
+    """返回文本和用量。不得把 SDK 的原始请求、认证头或服务端响应写入日志。"""
+    if configured_mode() == "codex":
+        return codex_cli.chat_with_usage(messages, system, max_tokens)
     cfg = provider_config()
     if not cfg["api_key"]:
-        raise RuntimeError("尚未配置模型，请设置模型环境变量后重启")
+        raise RuntimeError("未配置模型，请设置模型环境变量后重启服务")
+    import anthropic
+
     try:
         with anthropic.Anthropic(api_key=cfg["api_key"], base_url=cfg["base_url"] or None,
-                                 timeout=90, max_retries=1) as client:
+                                 timeout=90.0, max_retries=1) as client:
             resp = client.messages.create(model=cfg["model"], max_tokens=max_tokens,
                                           system=system or "", messages=messages)
-    except anthropic.APIError as exc:
-        raise RuntimeError(f"模型请求失败（{type(exc).__name__}），请检查网络、端点和凭证") from None
+    except Exception as exc:
+        raise RuntimeError(f"模型调用失败（{type(exc).__name__}），请检查端点、模型和凭证") from None
     used = (resp.usage.input_tokens + resp.usage.output_tokens) if resp.usage else 0
     return "".join(b.text for b in resp.content if b.type == "text"), used

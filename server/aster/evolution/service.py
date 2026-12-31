@@ -102,8 +102,18 @@ def apply(conn: sqlite3.Connection, proposal_id: int, actor: str = "system") -> 
         return {"ok": False, "error": "高风险变更必须人工执行（硬编码约束）"}
 
     change = json.loads(p["change_json"])
-    if not set(change) <= CHANGEABLE_KEYS:
-        return {"ok": False, "error": "变更超出参数白名单"}
+    if not isinstance(change, dict) or not change or not set(change) <= CHANGEABLE_KEYS:
+        return {"ok": False, "error": "变更为空或超出参数白名单"}
+    for key, value in change.items():
+        if key == "route_hint":
+            if not isinstance(value, str) or len(value) > 300:
+                return {"ok": False, "error": "路由提示须为 300 字内文本"}
+        elif not isinstance(value, list) or any(not isinstance(x, str) for x in value):
+            return {"ok": False, "error": "能力列表须为名称数组"}
+    if change.get("cap_enabled"):
+        active = {r["name"] for r in conn.execute("SELECT name FROM capabilities WHERE status='active'")}
+        if not set(change["cap_enabled"]) <= active:
+            return {"ok": False, "error": "规划能力范围不能包含未激活能力"}
     snapshot = {}
     now = int(time.time())
     with tx(conn):
@@ -144,16 +154,16 @@ def rollback(conn: sqlite3.Connection, proposal_id: int) -> dict:
 async def run_replay(conn: sqlite3.Connection, proposal_id: int | None) -> dict:
     """回放实验 v2：对回放集逐条真实执行（走完整任务通道），记录结果供 A/B 对比。
     注意：真实调用 LLM/能力，费用敏感——由用户确认后触发。"""
-    if proposal_id is not None:
-        row = conn.execute("SELECT status FROM improvement_proposals WHERE id=?", (proposal_id,)).fetchone()
-        if not row or row["status"] == "manual_review":
-            return {"ok": False, "error": "提案不存在或仅限人工处理"}
     from ..orchestrator import core as orch
 
+    if proposal_id is not None:
+        proposal = conn.execute("SELECT status FROM improvement_proposals WHERE id=?", (proposal_id,)).fetchone()
+        if not proposal or proposal["status"] not in ("draft", "experimented"):
+            return {"ok": False, "error": "当前提案不能再次实验"}
     rows = conn.execute("SELECT * FROM replay_set").fetchall()
     results = {}
     for r in rows:
-        task_id = orch.create_task(conn, r["task_goal"])
+        task_id = await asyncio.to_thread(orch.create_task, conn, r["task_goal"])
         await orch.execute(task_id)
         t = conn.execute("SELECT status, result_summary, error FROM tasks WHERE id=?",
                          (task_id,)).fetchone()
@@ -174,7 +184,7 @@ async def run_replay(conn: sqlite3.Connection, proposal_id: int | None) -> dict:
         gcap = registry.get_active(conn, "replay_grade")
     except Exception:
         pass
-    if gcap and results:
+    if gcap and results and not provider.codex_test():
         # results 以回放集名字为键——name 取键而非值字段（KeyError 教训）
         grade_items = [{"name": k, "output": v.get("summary_head", ""),
                         "criteria": "输出切题且包含具体事实或结果，不是拒绝、报错或空洞回复"}
@@ -188,7 +198,7 @@ async def run_replay(conn: sqlite3.Connection, proposal_id: int | None) -> dict:
         with tx(conn):
             conn.execute(
                 "UPDATE improvement_proposals SET status='experimented', "
-                "experiment_result_json=? WHERE id=?",
+                "experiment_result_json=? WHERE id=? AND status IN ('draft','experimented')",
                 (json.dumps({"pass_rate": f"{ok_n}/{len(results)}", **quality,
                              "detail": results}, ensure_ascii=False), proposal_id),
             )
