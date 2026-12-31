@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException
 from ..db import connect
 from ..gateway import core as gateway
 from ..providers import codex_cli, router as provider
-from ..runtime import registry
+from ..runtime import registry, sandbox
 
 router = APIRouter(tags=["system"])
 
@@ -23,7 +23,8 @@ def status() -> dict:
             "provider_ready": model["ready"],
             "provider": model,
             "self_improve_enabled": False,
-            "auto_install_enabled": not provider.codex_test() and os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
+            "strict_sandbox": sandbox.enabled(),
+            "auto_install_enabled": not sandbox.enabled() and not provider.codex_test() and os.getenv("ASTER_ENABLE_AUTO_INSTALL") == "1",
             "enabledCapabilities": enabled,
         }
     finally:

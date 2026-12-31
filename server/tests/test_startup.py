@@ -118,3 +118,22 @@ def test_command_checks_dependencies_and_serves_isolated_page(tmp_path):
                 process.kill()
                 raise
         assert f"http://{HOST}:{port}/" in output
+
+
+def test_autonomy_launcher_keeps_separate_data_and_assets(tmp_path):
+    project = tmp_path / "独立 运行"
+    project.mkdir()
+    command = shutil.copy(ROOT / "Aster-Autonomy.command", project)
+    probe = project / "Aster.command"
+    probe.write_text('#!/bin/sh\necho "$ASTER_TOOL_SANDBOX $ASTER_PORT $ASTER_DATA_DIR"\n')
+    probe.chmod(0o700)
+    env = _env(tmp_path, "")
+    del env["ASTER_PORT"], env["ASTER_DATA_DIR"]
+    result = _run([command], tmp_path, env)
+    assert result.returncode and "autonomy/dist" in result.stderr
+    page = project / "web/autonomy/dist/index.html"
+    page.parent.mkdir(parents=True)
+    page.write_text("Aster")
+    result = _run([command], tmp_path, env)
+    assert result.returncode == 0
+    assert result.stdout.strip() == f"strict 8320 {project.resolve()}/data/autonomy"

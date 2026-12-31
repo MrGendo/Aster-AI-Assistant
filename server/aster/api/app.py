@@ -1,4 +1,5 @@
 # FastAPI 应用：REST + SSE（任务进度轮询推送）
+import asyncio
 import fcntl
 import time
 from contextlib import asynccontextmanager, closing
@@ -11,11 +12,13 @@ from .. import scheduler
 from ..config import DATA_DIR
 from ..db import connect, migrate
 from ..gateway import core as gateway
+from ..memory.projects import ProjectError
+from ..orchestrator import continuations as queue
 from ..providers import router as provider
 from ..providers.codex_cli import CodexError
-from ..runtime import registry
+from ..runtime import registry, sandbox
 from ..watch import loop as watch_loop
-from . import caps, chat, discovery, evals, evolution, memories, schedules, system, tasks, todos
+from . import caps, chat, continuations, discovery, evals, evolution, memories, projects, schedules, system, tasks, todos
 
 
 @asynccontextmanager
@@ -39,16 +42,27 @@ async def _services():
         _recover(conn)
         _seed(conn)
     stop_watch = watch_loop.start()
+    stop = asyncio.Event()
+    worker = None
     try:
         scheduler.start()
+        if provider.codex_test():
+            worker = asyncio.create_task(queue.supervise(stop))
         yield
     finally:
+        stop.set()
+        if worker:
+            await worker
         scheduler.stop()
         stop_watch.set()
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Aster Platform", version="0.2.0", lifespan=lifespan)
+
+    @app.exception_handler(ProjectError)
+    async def unavailable_project(request: Request, exc: ProjectError):
+        return JSONResponse({"type": "error", "error": str(exc), "detail": str(exc)}, status_code=409)
 
     @app.exception_handler(CodexError)
     async def codex_unavailable(request: Request, exc: CodexError):
@@ -72,10 +86,12 @@ def create_app() -> FastAPI:
     app.include_router(tasks.router, prefix="/api")
     app.include_router(caps.router, prefix="/api")
     app.include_router(memories.router, prefix="/api")
+    app.include_router(projects.router, prefix="/api")
     app.include_router(system.router, prefix="/api")
     app.include_router(discovery.router, prefix="/api")
     app.include_router(evolution.router, prefix="/api")
     app.include_router(chat.router, prefix="/api")
+    app.include_router(continuations.router, prefix="/api")
     app.include_router(todos.router, prefix="/api")
     app.include_router(schedules.router, prefix="/api")
     app.include_router(evals.router, prefix="/api")
@@ -86,7 +102,10 @@ def create_app() -> FastAPI:
     dist = ROOT / "web" / "dist"
     # 独立构建供现有服务并行试用，日常实例始终使用原来的静态文件。
     test_dist = ROOT / "web" / "codex-test" / "dist"
-    if provider.codex_test() and (test_dist / "index.html").is_file():
+    strict_dist = ROOT / "web" / "autonomy" / "dist"
+    if provider.codex_test() and sandbox.enabled() and (strict_dist / "index.html").is_file():
+        dist = strict_dist
+    elif provider.codex_test() and (test_dist / "index.html").is_file():
         dist = test_dist
 
     # 缓存策略（vite 部署标准）：index.html 必须每次回源校验，否则浏览器会
@@ -112,6 +131,8 @@ def _recover(conn):
     now = int(time.time())
     for row in conn.execute("SELECT id FROM tasks WHERE status IN "
                             "('pending','planning','executing','verifying')").fetchall():
+        if queue.recover(conn, row):
+            continue
         core._fail(conn, row["id"], "服务在执行期间中断，请核对已有结果后手动重试")
     with conn:
         conn.execute("UPDATE runs SET finished_at=?,error='服务中断' WHERE finished_at IS NULL", (now,))

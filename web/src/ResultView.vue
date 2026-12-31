@@ -4,6 +4,7 @@
 import { computed, ref, watch } from "vue";
 import MarkdownIt from "markdown-it";
 import DagView from "./DagView.vue";
+import { isTerminal } from "./taskStatus.js";
 
 // Markdown 渲染（html:false 转义原始标签，本地内容的安全底线）
 const md = new MarkdownIt({ html: false, linkify: true }).disable("image");
@@ -15,12 +16,6 @@ const props = defineProps({
   pending: { type: Array, default: () => [] },  // 全局待审批列表（父级传入，避免组件内重复轮询）
 });
 const emit = defineEmits(["approve", "reject"]);
-
-const STATUS_TEXT = {
-  pending: "待处理", planning: "规划中", executing: "执行中", awaiting_user: "等待确认",
-  verifying: "验证中", completed: "已完成", partial: "部分完成", failed: "失败", cancelled: "已取消",
-};
-const isTerminal = (s) => ["completed", "partial", "failed", "cancelled"].includes(s);
 
 // 步骤级 trace：点击步骤行展开输入/输出
 const openStep = ref(null);

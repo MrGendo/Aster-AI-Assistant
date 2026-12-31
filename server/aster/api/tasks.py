@@ -9,7 +9,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from ..db import connect
 from ..gateway import core as gateway
 from ..runtime import artifacts
-from ..orchestrator import core as orchestrator
+from ..orchestrator import continuations as queue, core as orchestrator
 
 router = APIRouter(tags=["tasks"])
 
@@ -41,7 +41,8 @@ def list_tasks(status: str | None = None, query: str | None = None, limit: int =
     conn = connect()
     try:
         sql = ("SELECT id, goal, intent, status, cancel_requested, result_summary, error, "
-               "created_at, updated_at FROM tasks WHERE 1=1")
+               "created_at, updated_at, EXISTS(SELECT 1 FROM continuations WHERE task_id=tasks.id) "
+               "AS background FROM tasks WHERE 1=1")
         args: list = []
         if status:
             sql += " AND status=?"; args.append(status)
@@ -110,6 +111,8 @@ def retry_task(task_id: int, bg: BackgroundTasks) -> dict:
                 raise HTTPException(404, "任务不存在")
             if row["status"] not in ("failed", "cancelled", "partial", "awaiting_user") or orchestrator.is_running(task_id):
                 raise HTTPException(409, "请等待当前执行结束后重试")
+            if queue.lookup(conn, task_id):
+                raise HTTPException(409, "后台任务不能手动重放，请核对结果后重新提交")
             resume = row["status"] == "awaiting_user"
             if resume and conn.execute("SELECT 1 FROM tool_calls WHERE task_id=? AND status='pending'",
                                        (task_id,)).fetchone():
@@ -197,6 +200,8 @@ def patch_task(task_id: int, body: dict) -> dict:
         row = conn.execute("SELECT status,intent,goal FROM tasks WHERE id=?", (task_id,)).fetchone()
         if not row:
             raise HTTPException(404, "任务不存在")
+        if queue.lookup(conn, task_id):
+            raise HTTPException(409, "后台任务保留原始目标，请另行创建")
         if row["intent"] in ("self_improve", "platform", "evolve"):
             raise HTTPException(409, "已有进化记录须保留原目标，请新建任务")
         if row["status"] not in ("failed", "partial", "cancelled", "awaiting_user"):

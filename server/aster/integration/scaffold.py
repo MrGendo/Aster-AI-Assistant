@@ -6,12 +6,13 @@ import subprocess
 import time
 from uuid import uuid4
 
-from ..config import DATA_DIR, WORKER_PYTHON, SANDBOX_DIR
+from ..config import DATA_DIR, SANDBOX_DIR, WORKER_PYTHON
 from ..gateway import core as gateway
+from ..log import get_logger
 from ..providers import router as provider
 from ..runtime import runner
+from ..runtime import sandbox as tool_sandbox
 from ..runtime.environment import worker_env
-from ..log import get_logger
 
 log = get_logger("scaffold")
 
@@ -103,6 +104,8 @@ def _draft(candidate_id):
 
 def run_isolated_test(conn, candidate_id: int, task_id=None) -> dict:
     """L2 批准仅覆盖一个草稿快照。独立目录和环境不提供网络或系统调用隔离。"""
+    if tool_sandbox.enabled():
+        return {"ok": False, "error": "严格工具沙箱不执行外部适配器，也不安装依赖"}
     if provider.codex_test():
         return {"ok": False, "error": "Codex 测试模式不生成或执行适配器，不安装第三方依赖"}
     cand = conn.execute("SELECT * FROM candidates WHERE id=?", (candidate_id,)).fetchone()
@@ -157,6 +160,8 @@ def activate(conn, cid: int) -> dict:
     """候选、正式能力和版本记录必须同时生效，且绑定最后一次成功测试的快照。"""
     from ..evaluation import regression
 
+    if tool_sandbox.enabled():
+        raise ValueError("严格工具沙箱不接入外部适配器")
     if provider.codex_test():
         raise ValueError("Codex 测试模式不接入外部适配器")
     with conn:

@@ -8,6 +8,7 @@ from threading import Lock
 from contextlib import closing
 
 from .. import tsm
+from . import continuations as queue
 from ..db import connect, tx
 # planner 延迟导入（避免与 core 循环依赖）
 from ..gateway import core as gateway
@@ -279,9 +280,13 @@ async def _execute_locked(task_id: int) -> None:
     try:
         # 条件更新领取任务。晚到的后台回调不能重放已结束或仍待批准的任务。
         with tx(conn):
+            conn.execute("BEGIN IMMEDIATE")
+            if not queue.claim(conn, task_id):
+                return
             claimed = conn.execute("UPDATE tasks SET status='planning',updated_at=? "
                                    "WHERE id=? AND status='pending'", (int(time.time()), task_id))
-        if not claimed.rowcount or _stop_requested(conn, task_id):
+        finishing = bool((queue.current.get() or {}).get("finishing"))
+        if not claimed.rowcount or _stop_requested(conn, task_id, finishing=finishing):
             return
         task = conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
         intent = task["intent"]
@@ -643,6 +648,11 @@ def _budget_exceeded(conn: sqlite3.Connection, task_id: int, *, finishing=False)
     if not row:
         return None
     max_tok, max_usd = _budgets(conn)
+    job = queue.current.get()
+    if job and job["task_id"] == task_id:
+        if time.time() >= job["expires_at"]:
+            return "后台任务已超过时间上限"
+        max_tok = min(max_tok, job["max_tokens"])
     if row["tokens_used"] > max_tok or (not finishing and row["tokens_used"] == max_tok):
         return f"预算熔断：本任务已用 {row['tokens_used']} tokens（上限 {max_tok}）"
     if row["cost_usd"] > max_usd or (not finishing and row["cost_usd"] == max_usd):

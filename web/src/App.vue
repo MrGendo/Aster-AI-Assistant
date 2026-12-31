@@ -5,6 +5,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import MarkdownIt from "markdown-it";
 import ResultView from "./ResultView.vue";
 import EvaluationReport from "./EvaluationReport.vue";
+import ProjectMemory from "./ProjectMemory.vue";
+import Continuations from "./Continuations.vue";
+import RuntimeMetrics from "./RuntimeMetrics.vue";
+import { api } from "./api.js";
+import { STATUS_TEXT, isTerminal } from "./taskStatus.js";
 
 // 对话流里的 markdown 渲染（与 ResultView 同规则：html:false 防注入）
 const md = new MarkdownIt({ html: false, linkify: true }).disable("image");
@@ -29,6 +34,46 @@ let taskTimer;
 const convId = ref(null);
 const thread = ref([]);
 const openingConversation = ref(false);
+const runtimeView = ref("overview");
+const showOverview = computed(() => tab.value === "runtime" && runtimeView.value === "overview");
+const metricsPanel = ref(null);
+const projects = ref([]);
+const projectId = ref(null);
+const selectedProject = computed(() => projects.value.find(p => p.id === projectId.value));
+const projectError = ref("");
+let projectLoad = 0;
+// 手动选择或开始输入之后，不允许延迟返回的最近会话改变发送范围。
+let autoRestore = true;
+watch([projectId, goalText], () => { autoRestore = false; });
+async function loadProjects() {
+  const request = ++projectLoad;
+  try {
+    const rows = await api("/projects", { signal: AbortSignal.timeout(15000) });
+    if (!Array.isArray(rows)) throw new Error();
+    if (request === projectLoad) {
+      projects.value = rows;
+      projectError.value = "";
+    }
+  } catch {
+    if (request === projectLoad) projectError.value = "暂时无法读取项目列表，请重试。";
+  }
+}
+function openProjects() {
+  runtimeView.value = "projects";
+  tab.value = "runtime";
+  loadProjects();
+}
+function startProject(id) {
+  if (!sys.value?.provider.can_toggle || sending.value || openingConversation.value) return;
+  newConversation();
+  projectId.value = id;
+  tab.value = "home";
+}
+function askProject() {
+  const question = goalText.value.trim() || "请根据项目笔记概括当前目标和待确认的问题。";
+  if (!/^对话[:：]/.test(question)) goalText.value = "对话：" + question;
+  messageBox.value?.focus();
+}
 watch(convId, () => { followupId.value = null; });
 function followUp(id) {
   // 追问只绑定目标，不覆盖已输入的草稿，仍由用户确认发送。
@@ -36,6 +81,8 @@ function followUp(id) {
   messageBox.value?.focus();
 }
 function newConversation() {
+  autoRestore = false;
+  projectId.value = null;
   convId.value = null;
   thread.value = [];
   taskCards.value = {};
@@ -109,19 +156,7 @@ const draft = ref(null);
 const proposals = ref([]);
 const analyzing = ref(false);
 
-const STATUS_TEXT = {
-  pending: "待处理", planning: "规划中", executing: "执行中", awaiting_user: "等待确认",
-  verifying: "验证中", completed: "已完成", partial: "部分完成", failed: "失败", cancelled: "已取消",
-};
 const SCOPE_TEXT = { preference: "偏好", background: "背景", project: "项目" };
-const isTerminal = (s) => ["completed", "partial", "failed", "cancelled"].includes(s);
-
-async function api(path, opts) {
-  const res = await fetch(`/api${path}`, {
-    headers: { "Content-Type": "application/json" }, ...opts,
-  });
-  return res.ok ? res.json() : { httpStatus: res.status, error: (await res.json().catch(() => ({}))).detail || "请求失败" };
-}
 
 const switchingModel = ref(false);
 const switchError = ref("");
@@ -293,6 +328,7 @@ async function sendMessage() {
   // 单一入口：服务端分类——任务型在流里开任务卡气泡，对话/待办型进线程
   const target = followupId.value;
   const body = { message: goal, conversation_id: convId.value || undefined, followup_id: target || undefined };
+  if (projectId.value) body.project_id = projectId.value;
   const r = await api("/chat", { method: "POST", body: JSON.stringify(body) });
   if (r.conversation_id) convId.value = r.conversation_id;
   if (r.type && r.type !== "error" && goalText.value.trim() === goal) goalText.value = "";
@@ -347,6 +383,7 @@ function pollCards() {
   }
 }
 function restoreThread(data) {
+  projectId.value = data.project_id ?? null;
   thread.value = data.messages || [];
   taskCards.value = {};
   pollCards();
@@ -555,7 +592,7 @@ async function delConversation(cid) {
   // 不可逆删除：二次确认；删的是当前会话则同时清空对话流回到空态
   if (!confirm("删除这个会话及其全部消息？不可恢复。")) return;
   await api(`/conversations/${cid}`, { method: "DELETE" });
-  if (convId.value === cid) { convId.value = null; thread.value = []; }
+  if (convId.value === cid) newConversation();
   loadConvList();
 }
 async function openConversation(cid) {
@@ -584,12 +621,13 @@ watch(() => thread.value.length, async () => {
 
 onMounted(() => {
   refresh();
+  loadProjects();
   loadTodos();
   loadSchedules();
   loadNotifications();
   // 最新会话可能比用户首次发送更晚返回，不得覆盖新消息。
   api("/chat/latest").then((d) => {
-    if (d?.conversation_id && !convId.value && !thread.value.length && !sending.value && !openingConversation.value) {
+    if (autoRestore && d?.conversation_id && !convId.value && !thread.value.length && !sending.value && !openingConversation.value) {
       convId.value = d.conversation_id;
       restoreThread(d);
     }
@@ -615,8 +653,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
   <div class="shell">
     <nav class="side">
       <div class="brand">Aster</div>
-      <button v-for="t in [['home','首页'],['todos','待办'],['sched','定时'],['tasks','任务中心'],['caps','能力中心'],['disc','发现与评估'],['evo','成长与进化'],['settings','设置']]":key="t[0]"
-              :class="{ on: tab === t[0] }" @click="tab = t[0]">{{ t[1] }}</button>
+      <button v-for="t in [['home','首页'],['todos','待办'],['sched','定时'],['tasks','任务中心'],['runtime','运行中心'],['caps','能力中心'],['disc','发现与评估'],['evo','成长与进化'],['settings','设置']]" :key="t[0]"
+              :class="{ on: tab === t[0] }" @click="tab = t[0]; runtimeView = 'overview'">{{ t[1] }}</button>
       <!-- 通知铃铛：闹钟/定时任务完成推送（点开看最近通知） -->
       <div class="bell-wrap">
         <button class="bell" :class="{ on: notifOpen }" @click="notifOpen = !notifOpen">
@@ -649,6 +687,25 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
           <span class="hint">{{ sys?.provider.mode === "codex" ? "使用 Codex 额度" : sys?.provider_ready ? "模型已就绪" : "本地工具可用" }} · 跟踪任务和审批</span>
           <button class="ghost" :disabled="sending || openingConversation" @click="convPanel = !convPanel; loadConvList()">{{ openingConversation ? "正在读取…" : "历史会话" }}</button>
           <button v-if="convId" :disabled="sending || openingConversation" class="ghost" @click="newConversation">新对话</button>
+        </div>
+        <div v-if="sys?.provider.can_toggle || projectId" class="project-context">
+          <div class="row">
+            <label for="chat-project">项目</label>
+            <select id="chat-project" v-model="projectId" aria-label="会话项目" :disabled="!!convId || sending || openingConversation">
+              <option :value="null">不使用项目记忆</option>
+              <option v-if="projectId && !selectedProject" :value="projectId">项目名称暂不可用</option>
+              <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }} · {{ p.count }} 条笔记</option>
+            </select>
+            <button class="tiny" @click="openProjects">管理笔记</button>
+            <button v-if="projectId && sys?.provider.mode === 'codex'" class="tiny"
+                    :disabled="sending || openingConversation || !!followupId || goalText.trim().length > 3997" @click="askProject">询问项目</button>
+          </div>
+          <p v-if="projectError" class="err" role="alert">{{ projectError }} <button class="tiny" @click="loadProjects">重新读取</button></p>
+          <p v-if="projectId" class="meta">
+            <strong v-if="selectedProject?.name.length > 10">{{ selectedProject.name }} · </strong>
+            仅“对话：”或“规划执行：”开头的消息会向 Codex 附带项目笔记。历史消息会保留。{{ convId ? "换项目请新建对话。" : "" }}
+          </p>
+          <p v-else-if="convId" class="meta">当前会话未关联项目。选择项目请新建对话。</p>
         </div>
         <!-- 历史会话面板：点标题切回该会话查看全部往来 -->
         <div v-if="convPanel" class="conv-panel">
@@ -860,7 +917,7 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
             <span class="time">{{ new Date(t.created_at * 1000).toLocaleString() }}</span>
             <span class="row-actions" @click.stop>
               <button v-if="!isTerminal(t.status)" class="ghost" @click="cancelTask(t.id)">取消</button>
-              <button v-if="['failed','cancelled','partial','awaiting_user'].includes(t.status)" class="ghost" @click="retryTask(t.id)">重试</button>
+              <button v-if="!t.background && ['failed','cancelled','partial','awaiting_user'].includes(t.status)" class="ghost" @click="retryTask(t.id)">重试</button>
               <button v-if="isTerminal(t.status)" class="ghost danger" @click="deleteTask(t.id)">删除</button>
             </span>
           </div>
@@ -877,6 +934,21 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
           </span>
         </div>
         <p v-if="!lessons.length" class="empty">还没有教训记录——失败并不可怕，可怕的是不留痕</p>
+      </section>
+
+      <!-- 保留未确认的续跑表单和请求编号，切换页面时停止轮询。 -->
+      <section v-show="tab === 'runtime'">
+        <h1>运行中心</h1>
+        <div class="row">
+          <button :aria-pressed="runtimeView === 'overview'" :class="{primary: runtimeView === 'overview'}" @click="runtimeView = 'overview'">运行概览</button>
+          <button :aria-pressed="runtimeView === 'projects'" :class="{primary: runtimeView === 'projects'}" @click="openProjects">项目记忆</button>
+        </div>
+        <ProjectMemory v-if="tab === 'runtime' && runtimeView === 'projects'" :projects="projects" :initial-id="projectId" :list-error="projectError"
+                       :can-select="!!sys?.provider.can_toggle" :busy="sending || openingConversation"
+                       @refresh="loadProjects" @select="startProject" />
+        <Continuations v-show="showOverview" :active="showOverview" :provider-ready="!!sys?.provider_ready"
+                       :cancel-task="cancelTask" @detail="toggleDetail($event, true)" @changed="metricsPanel?.load()" />
+        <RuntimeMetrics v-if="showOverview" ref="metricsPanel" />
       </section>
 
       <!-- 能力中心 -->
@@ -906,8 +978,9 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
       <!-- 发现与评估（Stage 2）：结论先行，证据可展开（PRD §10.6） -->
       <section v-if="tab === 'disc'">
         <h1>发现与评估</h1>
-        <p class="hint">仅支持公开 GitHub 仓库。会联网读取主仓及最多两个对照仓。{{ sys?.provider_ready ? "模型分析将消耗当前模型额度。" : "当前只采集静态证据。" }}</p>
-        <form class="row cand-form" @submit.prevent="submitCand()">
+        <p v-if="sys?.strict_sandbox" class="hint">严格沙箱仅开放本地计算。请在普通测试实例评估公开仓库。</p>
+        <p v-else class="hint">仅支持公开 GitHub 仓库。会联网读取主仓及最多两个对照仓。{{ sys?.provider_ready ? "模型分析将消耗当前模型额度。" : "当前只采集静态证据。" }}</p>
+        <form v-if="!sys?.strict_sandbox" class="row cand-form" @submit.prevent="submitCand()">
           <input aria-label="公开仓库地址" v-model="candUrl" placeholder="https://github.com/owner/repo" />
           <button class="primary" :disabled="!candUrl.trim() || submittingCand">评估</button>
         </form>
@@ -925,7 +998,7 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
             <div v-if="!c.evaluating" class="cand-actions">
               <button v-if="report?.candidate_id === c.id && report.id === c.report_id" @click="closeReport">收起报告</button>
               <button v-else-if="c.report_id" @click="openReport(c.id)">查看报告</button>
-              <button v-if="c.lifecycle !== 'archived'" :disabled="submittingCand" @click="submitCand(c.repo_url)">重新评估</button>
+              <button v-if="!sys?.strict_sandbox && c.lifecycle !== 'archived'" :disabled="submittingCand" @click="submitCand(c.repo_url)">重新评估</button>
               <template v-if="!testInstance">
                 <button v-if="c.lifecycle === 'compared'" @click="genScaffold(c.id)">生成适配草稿</button>
                 <button v-if="['compared','pending_approval'].includes(c.lifecycle)" @click="openDraft(c.id)">看草稿</button>
@@ -1019,7 +1092,8 @@ watch(tab, (t) => { if (t === "todos") loadTodos(); if (t === "sched") loadSched
           </div>
         </div>
         <div class="card">
-          <b>记忆（用户可查看、修改、删除）</b>
+          <b>普通记忆</b>
+          <p class="meta">Codex 不读取普通记忆。需要在多个会话使用的项目笔记可在运行中心管理。</p>
           <div class="row">
             <select v-model="newMem.scope">
               <option value="preference">偏好</option><option value="background">背景</option><option value="project">项目</option>
@@ -1062,6 +1136,10 @@ main { flex: 1; min-width: 0; padding: 28px 36px; max-width: 1080px; margin: 0 a
 .chat-top { display: flex; align-items: center; gap: 12px; padding: 14px 0 10px; border-bottom: 1px solid var(--line); }
 .chat-top .chat-title { font-weight: 700; font-size: 16px; }
 .chat-top .hint { flex: 1; }
+.project-context { border-bottom: 1px solid var(--line); font-size: 13px; padding: 6px 0; }
+.project-context .row { margin: 0; }
+.project-context select { width: auto; min-width: 0; max-width: 290px; flex: 1; padding: 5px 8px; }
+.project-context button { white-space: nowrap; }
 .chat-scroll { flex: 1; overflow-y: auto; padding: 16px 4px; display: flex; flex-direction: column; gap: 10px; }
 .chat-empty { margin: auto; color: var(--dim); text-align: center; }
 .bub { max-width: 76%; padding: 9px 14px; border-radius: 14px; font-size: 14px; white-space: pre-wrap; }

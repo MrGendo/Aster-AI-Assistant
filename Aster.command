@@ -11,6 +11,9 @@ if [ ! -x "$python" ] || ! "$python" -c 'import apscheduler, fastapi, httpx, key
     exit 1
 fi
 page=web/codex-test/dist/index.html
+if [ "${ASTER_TOOL_SANDBOX:-}" = strict ] && [ -s web/autonomy/dist/index.html ]; then
+    page=web/autonomy/dist/index.html
+fi
 [ -f "$page" ] || page=web/dist/index.html
 if [ ! -s "$page" ]; then
     printf '%s\n' '缺少前端页面。请在项目目录运行以下命令后再启动。' \

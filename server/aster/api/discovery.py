@@ -9,6 +9,7 @@ from ..db import connect, tx
 from ..evaluation import lifecycle, pipeline
 from ..integration import scaffold
 from ..log import get_logger
+from ..runtime import sandbox
 
 log = get_logger("api:discovery")
 router = APIRouter(tags=["discovery"])
@@ -17,6 +18,8 @@ router = APIRouter(tags=["discovery"])
 @router.post("/candidates")
 def submit_candidate(body: dict, bg: BackgroundTasks) -> dict:
     """提交仓库链接：登记候选（幂等）→ 后台跑评估流水线"""
+    if sandbox.enabled():
+        raise HTTPException(409, "严格沙箱不采集外部仓库，请使用普通实例")
     url = pipeline.repo_address(str(body.get("repo_url") or ""))
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}", url) or url.lower().endswith(".git"):
         raise HTTPException(422, "需要 https://github.com/<owner>/<repo> 链接")
@@ -217,6 +220,8 @@ def get_watchlist() -> list[dict]:
 
 @router.post("/watchlist")
 def add_watch(body: dict) -> dict:
+    if sandbox.enabled():
+        raise HTTPException(409, "严格沙箱不采集外部仓库，请使用普通实例")
     url = pipeline.repo_address(str(body.get("repo_url") or ""))
     if not re.fullmatch(r"https://github\.com/[A-Za-z0-9_-]{1,100}/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}", url) or url.lower().endswith(".git"):
         raise HTTPException(422, "需要 GitHub 仓库链接")

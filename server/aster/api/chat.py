@@ -9,6 +9,7 @@ from fastapi import APIRouter, BackgroundTasks
 from .. import todos as todo_logic
 from ..chat import service as chat_svc
 from ..db import connect, tx
+from ..memory import projects
 from ..orchestrator import core as orchestrator
 from ..providers import router as provider
 
@@ -63,9 +64,9 @@ def _todo_list() -> str:
     return "进行中待办：\n" + "\n".join(lines) + more + (f"\n已完成 {done_n} 条" if done_n else "")
 
 
-def _receipt(cid, message, reply):
+def _receipt(cid, message, reply, project_id):
     with closing(connect()) as conn:
-        cid = chat_svc.get_or_create(conn, cid)
+        cid = chat_svc.get_or_create(conn, cid, project_id)
         chat_svc.record_pair(conn, cid, message, reply, roles=("local_user", "local_reply"))
     return {"type": "todo", "reply": reply, "conversation_id": cid}
 
@@ -79,6 +80,11 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         return {"type": "error", "error": "会话编号无效"}
     if not message or len(message) > 4000:
         return {"type": "error", "error": "消息为空或过长"}
+
+    project_id = body.get("project_id")
+    with closing(connect()) as conn:
+        projects.validate_selection(conn, conversation_id, project_id)
+    use_notes = message.startswith(("对话：", "对话:")) and "followup_id" not in body
 
     # 任务型输入（链接/热点/统计/记忆/规划等）照旧走任务链
     # 明确要求对话时直接带入会话历史，避免把追问误判为新任务或重复请求模型。
@@ -102,9 +108,9 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         intent, used = orchestrator.classify_with_usage(message)
     # 待办是轻量 DB 操作，不走任务机：直接执行并回执（不产生任务噪音）
     if intent == "todo_add":
-        return _receipt(conversation_id, message, _todo_add(message))
+        return _receipt(conversation_id, message, _todo_add(message), project_id)
     if intent == "todo_list":
-        return _receipt(conversation_id, message, _todo_list())
+        return _receipt(conversation_id, message, _todo_list(), project_id)
     # 闹钟/定时任务：同样轻量，建调度后回执（时间没解析出来时引导用户补时间）
     if intent in ("alarm", "schedule"):
         from .. import scheduler as job_sched
@@ -121,14 +127,14 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
         nxt = (f"，下次 {time.strftime('%m-%d %H:%M', time.localtime(row['next_run_at']))}"
                if row["next_run_at"] else "")
         label = "闹钟已设" if kind == "alarm" else "定时任务已建"
-        return _receipt(conversation_id, message, f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）")
+        return _receipt(conversation_id, message, f"{label}：{row['goal'][:60]}（{job_sched.describe_trigger(tj)}{nxt}）", project_id)
     if intent != "chat":
         # 一次分类即确定入口，缺口检索留给后台进化任务，避免重复模型调用。
         intent = {"gap": "evolve", "platform": "self_improve"}.get(intent, intent)
         conn = connect()
         try:
-            cid = chat_svc.get_or_create(conn, conversation_id)
-            task_id = orchestrator.create_task_with_intent(conn, message, intent, initial_tokens=used)
+            cid = chat_svc.get_or_create(conn, conversation_id, project_id)
+            task_id = orchestrator.create_task_with_intent(conn, message, intent, project_id, initial_tokens=used)
             chat_svc.record_task(conn, cid, message, task_id)
         finally:
             conn.close()
@@ -140,9 +146,9 @@ def chat_entry(body: dict, bg: BackgroundTasks) -> dict:
 
     conn = connect()
     try:
-        cid = conversation_id if target else chat_svc.get_or_create(conn, conversation_id)
+        cid = conversation_id if target else chat_svc.get_or_create(conn, conversation_id, project_id)
         try:
-            reply = chat_svc.converse(conn, cid, message, target)
+            reply = chat_svc.converse(conn, cid, message, target, project_id=project_id if use_notes else None)
         except RuntimeError as exc:
             return {"type": "error", "error": str(exc), "conversation_id": cid}
         return {"type": "chat", "conversation_id": cid, "reply": reply}
@@ -173,6 +179,7 @@ def delete_conversation(cid: int) -> dict:
         with tx(conn):
             cur = conn.execute("DELETE FROM messages WHERE conversation_id=?", (cid,))
             conn.execute("DELETE FROM conversations WHERE id=?", (cid,))
+            conn.execute("DELETE FROM settings WHERE key=?", (f"notes.thread.{cid}",))
         return {"ok": cur.rowcount >= 0, "deleted_messages": cur.rowcount}
     finally:
         conn.close()
@@ -185,7 +192,8 @@ def chat_latest() -> dict:
     try:
         active = chat_svc.list_conversations(conn, 1)
         cid = active[0]["id"] if active else None
-        return {"conversation_id": cid, "messages": chat_svc.thread(conn, cid, limit=30) if cid else []}
+        return {"conversation_id": cid, "project_id": projects.thread_project(conn, cid) if cid else None,
+                "messages": chat_svc.thread(conn, cid, limit=30) if cid else []}
     finally:
         conn.close()
 
@@ -194,7 +202,7 @@ def chat_latest() -> dict:
 def chat_thread(conversation_id: int) -> dict:
     conn = connect()
     try:
-        return {"conversation_id": conversation_id,
+        return {"conversation_id": conversation_id, "project_id": projects.thread_project(conn, conversation_id),
                 "messages": chat_svc.thread(conn, conversation_id)}
     finally:
         conn.close()

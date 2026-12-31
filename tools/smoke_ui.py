@@ -89,6 +89,8 @@ def check_switch(page, url):
         assert page.request.get(url + "/api/system/status").json()["provider_ready"]
     check_one_time(page, url)
     check_candidates(page, url)
+    check_runtime(page, url)
+    check_projects(page, url)
     check_history(page, url)
     assert not errors, errors
 
@@ -139,6 +141,138 @@ def check_candidates(page, url):
     assert not page.locator(".evaluation").count()
     page.unroute("**/api/candidates")
     page.unroute("**/api/candidates/7/report")
+
+
+def check_runtime(page, url):
+    # 只拦截本页的后台请求。真实队列、沙箱和模型保持关闭。
+    status = {"enabled": False, "paused": False, "available": True, "items": [],
+              "sandbox": {"enabled": True, "backend": "模拟环境", "available": True, "allowed": ["text_stats"]}}
+    requests = []
+
+    def queue(route):
+        req = route.request
+        if req.method == "PUT":
+            status["enabled"] = req.post_data_json["enabled"]
+        elif req.method == "POST":
+            body = req.post_data_json
+            requests.append(body)
+            if len(requests) == 1:
+                return route.abort()
+            status["items"] = [dict(body, id=89, status="pending", attempts=0, tokens_used=0, done_steps=0,
+                                    total_steps=1, expires_at=1800000000)]
+            return route.fulfill(json={"id": 89})
+        route.fulfill(json=status)
+
+    def cancel(route):
+        status["items"][0]["status"] = "cancelled"
+        route.fulfill(json={"ok": True})
+
+    metrics = {"days": 30, "total": 4, "terminal": 4, "completed": 2, "completion_rate": 0.5,
+               "quality": {"reviewed": 1, "passed": 1, "unreviewed": 3, "pass_rate": 1},
+               "duration": {"samples": 4, "avg_seconds": 1, "p95_seconds": 2}, "tokens_used": 3, "cost_usd": 0,
+               "by_intent": [{"intent": "planned", "total": 4, "terminal": 4, "completed": 2, "completion_rate": 0.5}],
+               "by_status": {"completed": 2, "failed": 2}}
+    page.route("**/api/continuations", queue)
+    page.route("**/api/tasks/89", lambda r: r.fulfill(json=status["items"][0]))
+    page.route("**/api/tasks/89/cancel", cancel)
+    page.route("**/api/evals/metrics?days=30", lambda r: r.fulfill(json=metrics))
+    page.goto(url)
+    page.get_by_role("button", name="运行中心").click()
+    page.get_by_text("这段时间内还没有任务。").wait_for()
+    assert page.locator(".measures dd").all_text_contents() == ["—"] * 3
+    page.get_by_label("统计时间范围").select_option("30")
+    page.get_by_text("评审覆盖率").wait_for()
+    assert page.locator(".measures dd").all_text_contents() == ["50%", "25%", "100%"]
+    page.get_by_text("按任务类型查看").click()
+    page.get_by_text("planned", exact=True).wait_for()
+    assert not requests
+    page.get_by_role("button", name="启用后台续跑").click()
+    page.get_by_label("任务类型", exact=True).select_option("planned")
+    page.get_by_text("消耗额度", exact=False).wait_for()
+    page.get_by_label("任务类型", exact=True).select_option("local")
+    box = page.get_by_label("后台任务内容")
+    box.fill("仅测试本地统计")
+    submit = page.get_by_role("button", name="提交本地统计")
+    submit.click()
+    page.get_by_text("提交未确认", exact=False).wait_for()
+    page.get_by_role("button", name="首页").click()
+    page.get_by_role("button", name="运行中心").click()
+    assert box.input_value() == "仅测试本地统计"
+    submit.click()
+    page.get_by_text("任务 #89 已提交。").wait_for()
+    assert len(requests) == 2 and requests[0] == requests[1] and requests[0]["request_id"]
+    assert requests[0]["kind"] == "local" and requests[0]["max_attempts"] == 3
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.get_by_role("button", name="关闭后台续跑").click()
+    page.get_by_role("button", name="启用后台续跑").wait_for()
+    page.get_by_role("button", name="取消", exact=True).click()
+    page.get_by_text("已取消", exact=True).wait_for()
+    page.get_by_role("button", name="查看详情").click()
+    page.locator(".detail").get_by_text("仅测试本地统计").wait_for()
+    for path in ("continuations", "tasks/89", "tasks/89/cancel", "evals/metrics?days=30"):
+        page.unroute("**/api/" + path)
+
+
+def check_projects(page, url):
+    # 笔记与关联会话全部模拟，不在项目记忆库创建样例，不调用模型。
+    project = {"id": 701, "name": "验收项目", "count": 0}
+    notes = []
+
+    def note_api(route):
+        req = route.request
+        if req.method == "GET":
+            return route.fulfill(json=notes)
+        notes.clear()
+        if req.method != "DELETE":
+            notes.append({"id": 1, "content": req.post_data_json["content"], "updated_at": 1700000000})
+        project["count"] = len(notes)
+        route.fulfill(json={"ok": True, "id": 1})
+
+    page.route("**/api/projects", lambda r: r.fulfill(json=project if r.request.method == "POST" else [project]))
+    page.route("**/api/projects/701/notes**", note_api)
+    page.route("**/api/chat", lambda r: r.fulfill(json={"type": "chat", "conversation_id": 71, "reply": "已接收问题"}))
+    page.goto(url)
+    page.get_by_role("button", name="管理笔记").click()
+    page.get_by_label("新项目名称").fill(project["name"])
+    page.get_by_role("button", name="新建项目").click()
+    note = page.get_by_label("项目笔记内容")
+    note.fill("只保存到项目")
+    page.get_by_role("button", name="保存笔记").click()
+    page.get_by_text("只保存到项目", exact=True).wait_for()
+    page.get_by_role("button", name="编辑", exact=True).click()
+    note.fill("新项目约定")
+    page.get_by_role("button", name="保存修改").click()
+    page.get_by_text("新项目约定", exact=True).wait_for()
+    page.get_by_role("button", name="用此项目新建对话").click()
+    box = page.get_by_label("任务或消息")
+    box.fill("有哪些约定？")
+    page.get_by_role("button", name="询问项目").click()
+    assert box.input_value() == "对话：有哪些约定？"
+    with page.expect_request(url + "/api/chat") as request:
+        box.press("Enter")
+    assert request.value.post_data_json == {"message": "对话：有哪些约定？", "project_id": 701}
+    page.get_by_text("已接收问题").wait_for()
+    page.route("**/api/chat/latest", lambda r: r.fulfill(json={
+        "conversation_id": 71, "project_id": 701, "messages": [{"role": "assistant", "content": "会话已恢复"}]}))
+    page.reload()
+    page.get_by_text("会话已恢复").wait_for()
+    project_box = page.get_by_label("会话项目")
+    assert project_box.is_disabled() and project_box.input_value() == "701"
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.get_by_role("button", name="新对话").click()
+    assert project_box.is_enabled() and project_box.input_value() != "701"
+    box.fill("独立会话")
+    with page.expect_request(url + "/api/chat") as request:
+        box.press("Enter")
+    assert request.value.post_data_json == {"message": "独立会话"}
+    page.get_by_role("button", name="管理笔记").click()
+    page.get_by_label("管理的项目").select_option("701")
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.get_by_role("button", name="删除", exact=True).click()
+    page.get_by_text("新项目约定", exact=True).wait_for(state="hidden")
+    assert not notes
+    for path in ("projects", "projects/701/notes**", "chat", "chat/latest"):
+        page.unroute("**/api/" + path)
 
 
 def check_history(page, url):
@@ -221,7 +355,7 @@ def run(codex=False):
                 browser.close()
             if codex:
                 assert not (Path(temp) / "inference").exists()
-                print("浏览器验收通过，已核对测试示例、离线切换、一次性提醒、评估证据、追问请求、失败用量和步骤详情，未执行推理。")
+                print("浏览器验收通过，已核对离线切换、提醒、评估、运行中心、项目记忆、追问及步骤详情，未执行推理。")
             else:
                 print("浏览器验收通过，已核对统计、下载、自动重试、会话恢复、搜索与详情、审批前取消、人工提案和窄屏布局。")
         finally:

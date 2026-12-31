@@ -5,6 +5,7 @@ import time
 
 from ..db import tx
 from ..providers import router as provider
+from . import sandbox
 
 # 内置能力描述同时用作规划器的输入契约
 BUILTIN = [
@@ -180,6 +181,8 @@ _CODEX_TOOLS = {"text_stats", "hot_news_digest", "repo_analysis", "repo_compare"
 
 
 def unavailable_in_test(name: str) -> bool:
+    if sandbox.enabled() and name not in sandbox.ALLOWED and name not in ("llm_task", "llm_verify"):
+        return True
     return provider.codex_test() and name not in _CODEX_TOOLS
 
 

@@ -6,7 +6,8 @@ import re
 import sqlite3
 from ..log import get_logger
 from ..providers import codex_cli, router as provider
-from ..runtime import registry
+from ..runtime import registry, sandbox
+from . import continuations as queue
 
 log = get_logger("planner")
 
@@ -66,6 +67,8 @@ def _cap_lines(conn: sqlite3.Connection) -> str:
     enabled = settings.get("evo.cap_enabled")
     lines = []
     for r in rows:
+        if (queue.restricted.get() or sandbox.enabled()) and r["name"] not in queue.PLAN_TOOLS:
+            continue
         if registry.unavailable_in_test(r["name"]):
             continue
         if isinstance(enabled, list) and enabled and r["name"] not in enabled:
@@ -167,6 +170,8 @@ def validate_plan(plan: dict, conn: sqlite3.Connection, known_keys: dict[int, se
                         "fallback": fallback, "run_if": cond.strip(),
                         "on_fail": "abort" if name == "llm_verify" else policy})
         seen[seq] = {key}
+    if (queue.restricted.get() or sandbox.enabled()) and not queue.allowed_steps(conn, checked):
+        return []
     return checked
 
 
